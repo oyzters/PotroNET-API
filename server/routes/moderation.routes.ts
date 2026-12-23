@@ -25,11 +25,14 @@ const CATEGORY_LABELS: Record<string, string> = {
 
 const MEDIA_KEY = /^posts\/\d{4}\/\d{2}\/[A-Za-z0-9._-]+$/;
 
+/** Por atender: `reviewed` lo dejaban versiones anteriores del panel y seguía sin resolverse. */
+export const OPEN_REPORTS = ['pending', 'reviewed'];
+
 /** Lo reportado ya no existe: sus reportes pendientes quedan atendidos. */
 async function closeReports(moderatorId: string, targetId: string) {
     const { error } = await supabaseAdmin.from('reports')
         .update({ status: 'resolved', reviewed_by: moderatorId, resolved_at: new Date().toISOString(), resolution_note: 'Contenido retirado' })
-        .eq('target_id', targetId).eq('status', 'pending');
+        .eq('target_id', targetId).in('status', OPEN_REPORTS);
     if (error) throw error;
 }
 
@@ -120,6 +123,37 @@ export async function moderationRemoveComment(req: VercelRequest, res: VercelRes
     } catch (err) { return serverError(res, err); }
 }
 
+// POST /moderation/reviews/:id/remove
+export async function moderationRemoveReview(req: VercelRequest, res: VercelResponse, id: string) {
+    if (!isValidUUID(id)) return res.status(400).json({ error: 'ID inválido' });
+    if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+
+    const user = await getAuthUser(req);
+    if (!user) return res.status(401).json({ error: 'No autenticado' });
+    if (!requireAdmin(user)) return res.status(403).json({ error: 'Se requieren permisos de moderador' });
+
+    const { category } = req.body ?? {};
+    if (!VALID_CATEGORIES.includes(category)) return res.status(400).json({ error: 'Elige un motivo' });
+    const reason = text(req.body.reason).slice(0, 500);
+
+    const { data: review, error } = await supabaseAdmin.from('professor_reviews').delete().eq('id', id).select('user_id, comment').maybeSingle();
+    if (error) throw error;
+    if (!review) return res.status(404).json({ error: 'Reseña no encontrada' });
+
+    await closeReports(user.id, id);
+    // Sin decir de quién era: la reseña es anónima también para quien modera
+    await logAction({
+        moderatorId: user.id, action: 'delete_review', targetContentId: id, category, reason,
+        meta: { content_preview: (review.comment ?? '').slice(0, 100) },
+    });
+    notify({
+        userId: review.user_id, type: 'moderation', url: '/guidelines',
+        title: `Quitamos una de tus reseñas: ${CATEGORY_LABELS[category]}`,
+        body: reason || 'No cumplía las normas de la comunidad.',
+    });
+    return res.status(200).json({ message: 'Reseña eliminada' });
+}
+
 // POST /moderation/users/:id/warn
 export async function moderationWarnUser(req: VercelRequest, res: VercelResponse, id: string) {
     if (!isValidUUID(id)) return res.status(400).json({ error: 'ID inválido' });
@@ -194,7 +228,7 @@ export async function moderationStats(req: VercelRequest, res: VercelResponse) {
 
     try {
         const [pendingReports, actionsToday, activeWarnings, recentActions] = await Promise.all([
-            supabaseAdmin.from('reports').select('*', { count: 'exact', head: true }).eq('status', 'pending'),
+            supabaseAdmin.from('reports').select('*', { count: 'exact', head: true }).in('status', OPEN_REPORTS),
             supabaseAdmin.from('moderation_actions').select('*', { count: 'exact', head: true })
                 .gte('created_at', `${today()}T00:00:00-07:00`),
             supabaseAdmin.from('user_warnings').select('*', { count: 'exact', head: true }),
@@ -230,7 +264,7 @@ export async function moderationReports(req: VercelRequest, res: VercelResponse)
         const { data, error, count } = await supabaseAdmin
             .from('reports')
             .select('*, reporter:profiles!reports_reporter_id_fkey(id, full_name, email)', { count: 'exact' })
-            .eq('status', status)
+            .in('status', status === 'pending' ? OPEN_REPORTS : [status])
             .order('created_at', { ascending: false })
             .range(page.from, page.to);
 
@@ -249,14 +283,14 @@ export async function moderationResolveReport(req: VercelRequest, res: VercelRes
     if (!requireAdmin(user)) return res.status(403).json({ error: 'Se requieren permisos de moderador' });
 
     const { status, resolution_note } = req.body;
-    const validStatuses = ['reviewed', 'resolved', 'dismissed'];
-    if (!status || !validStatuses.includes(status))
+    const note = text(resolution_note).slice(0, 500);
+    if (!['resolved', 'dismissed'].includes(status))
         return res.status(400).json({ error: 'Estado inválido' });
 
     try {
         const { data, error } = await supabaseAdmin
             .from('reports')
-            .update({ status, reviewed_by: user.id, resolved_at: new Date().toISOString(), resolution_note: resolution_note || '' })
+            .update({ status, reviewed_by: user.id, resolved_at: new Date().toISOString(), resolution_note: note })
             .eq('id', id)
             .select()
             .single();
@@ -267,7 +301,7 @@ export async function moderationResolveReport(req: VercelRequest, res: VercelRes
             moderatorId: user.id,
             action: status === 'dismissed' ? 'dismiss_report' : 'resolve_report',
             targetContentId: id,
-            reason: resolution_note || '',
+            reason: note,
         });
 
         return res.status(200).json({ report: data });

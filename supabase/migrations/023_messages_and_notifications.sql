@@ -91,11 +91,11 @@ DROP TRIGGER IF EXISTS comments_remove_notice ON public.publication_comments;
 CREATE TRIGGER comments_remove_notice AFTER DELETE ON public.publication_comments
   FOR EACH ROW EXECUTE FUNCTION public.remove_comment_notice();
 
--- Bitácora: borrar una cuenta también queda registrado
+-- Bitácora: borrar una cuenta, retirar una reseña y mandar un aviso también quedan registrados
 ALTER TABLE public.moderation_actions DROP CONSTRAINT IF EXISTS moderation_actions_action_type_check;
 ALTER TABLE public.moderation_actions ADD CONSTRAINT moderation_actions_action_type_check CHECK (action_type IN (
   'delete_publication', 'delete_comment', 'warn_user', 'ban_user', 'unban_user',
-  'role_change', 'delete_user', 'resolve_report', 'dismiss_report'
+  'role_change', 'delete_user', 'resolve_report', 'dismiss_report', 'delete_review', 'send_notice'
 ));
 
 -- La API ya escribía esta fecha pero la columna no existía: resolver un reporte fallaba

@@ -1,12 +1,11 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser, requireAdmin, requireSudo } from '../lib/auth';
 import { logAction } from '../lib/audit';
-import { paging, serverError, text } from '../lib/http';
+import { pageInfo, paging, serverError, text } from '../lib/http';
 import { deleteFiles } from '../lib/r2';
-import { withTargets } from '../lib/reports';
 import { accentPattern, quoted } from '../lib/search';
 import { isValidUUID } from '../lib/validate';
-import { removePublication } from './moderation.routes';
+import { OPEN_REPORTS } from './moderation.routes';
 import { supabaseAdmin } from '../lib/supabase';
 import { background } from '../lib/background';
 import { sendOptionalEmail } from '../lib/notify';
@@ -28,7 +27,7 @@ export async function adminStats(req: VercelRequest, res: VercelResponse) {
         const [
             usersResult, pubsResult, careersResult, professorsResult,
             tutoringResult, resourcesResult, pendingReportsResult,
-            commentsResult, messagesResult, subjectsResult, professorReqResult,
+            commentsResult, messagesResult, subjectsResult, professorReqResult, nicknamesResult,
         ] = await Promise.all([
             supabaseAdmin.from('profiles').select('*', { count: 'exact', head: true }),
             supabaseAdmin.from('publications').select('*', { count: 'exact', head: true }),
@@ -36,11 +35,12 @@ export async function adminStats(req: VercelRequest, res: VercelResponse) {
             supabaseAdmin.from('professors').select('*', { count: 'exact', head: true }).eq('is_approved', true),
             supabaseAdmin.from('tutoring_offers').select('*', { count: 'exact', head: true }).eq('is_active', true),
             supabaseAdmin.from('resources').select('*', { count: 'exact', head: true }),
-            supabaseAdmin.from('reports').select('*', { count: 'exact', head: true }).eq('status', 'pending'),
+            supabaseAdmin.from('reports').select('*', { count: 'exact', head: true }).in('status', OPEN_REPORTS),
             supabaseAdmin.from('publication_comments').select('*', { count: 'exact', head: true }),
             supabaseAdmin.from('messages').select('*', { count: 'exact', head: true }),
             supabaseAdmin.from('career_subjects').select('*', { count: 'exact', head: true }),
             supabaseAdmin.from('professor_requests').select('*', { count: 'exact', head: true }).eq('status', 'pending'),
+            supabaseAdmin.from('professor_nickname_suggestions').select('*', { count: 'exact', head: true }).eq('status', 'pending'),
         ]);
 
         const [
@@ -74,6 +74,7 @@ export async function adminStats(req: VercelRequest, res: VercelResponse) {
                 // Moderación / alertas
                 pendingReports: pendingReportsResult.count || 0,
                 pendingProfessorRequests: professorReqResult.count || 0,
+                pendingNicknames: nicknamesResult.count || 0,
                 bannedUsers: bannedUsers.count || 0,
                 activeWarnings: activeWarningsResult.count || 0,
 
@@ -165,54 +166,7 @@ export async function adminUsers(req: VercelRequest, res: VercelResponse) {
     return res.status(405).json({ error: 'Method not allowed' });
 }
 
-// GET|PATCH /admin/reports
-export async function adminReports(req: VercelRequest, res: VercelResponse) {
-    const user = await getAuthUser(req);
-    if (!requireAdmin(user)) return res.status(403).json({ error: 'Se requieren permisos de administrador' });
-
-    if (req.method === 'GET') {
-        try {
-            const { page, limit, from: offset } = paging(req, 20);
-            const status = req.query.status as string;
-
-            let query = supabaseAdmin.from('reports')
-                .select(`*, reporter:profiles!reports_reporter_id_fkey(id, full_name, email)`, { count: 'exact' })
-                .order('created_at', { ascending: false }).range(offset, offset + limit - 1);
-            if (status) query = query.eq('status', status);
-
-            const { data, error, count } = await query;
-            if (error) throw error;
-            return res.status(200).json({
-                reports: await withTargets(data), pagination: { page, limit, total: count, totalPages: Math.ceil((count || 0) / limit) },
-            });
-        } catch (err) { return serverError(res, err); }
-    }
-
-    if (req.method === 'PATCH') {
-        const { report_id, status, resolution_note, resolved_content_deleted } = req.body;
-        if (!report_id || !status) return res.status(400).json({ error: 'Faltan datos del reporte' });
-        const validStatuses = ['reviewed', 'resolved', 'dismissed'];
-        if (!validStatuses.includes(status))
-            return res.status(400).json({ error: 'Estado inválido' });
-
-        const updates: any = { status, reviewed_by: user!.id, resolved_at: new Date().toISOString() };
-        if (resolution_note !== undefined) updates.resolution_note = resolution_note;
-        if (resolved_content_deleted !== undefined) updates.resolved_content_deleted = resolved_content_deleted;
-
-        try {
-            const { data, error } = await supabaseAdmin.from('reports')
-                .update(updates).eq('id', report_id)
-                .select(`*, reporter:profiles!reports_reporter_id_fkey(id, full_name, email)`).single();
-            if (error) throw error;
-            await logAction({ moderatorId: user!.id, action: status === 'dismissed' ? 'dismiss_report' : 'resolve_report', targetContentId: report_id, reason: resolution_note });
-            return res.status(200).json({ report: data });
-        } catch (err) { return serverError(res, err); }
-    }
-
-    return res.status(405).json({ error: 'Method not allowed' });
-}
-
-// GET|DELETE /admin/publications
+// GET /admin/publications
 export async function adminPublications(req: VercelRequest, res: VercelResponse) {
     const user = await getAuthUser(req);
     if (!requireAdmin(user)) return res.status(403).json({ error: 'Se requieren permisos de administrador' });
@@ -238,6 +192,7 @@ export async function adminPublications(req: VercelRequest, res: VercelResponse)
                     .from('reports')
                     .select('target_id')
                     .eq('report_type', 'publication')
+                    .in('status', OPEN_REPORTS)
                     .in('target_id', ids);
                 reportCounts = (reps || []).reduce<Record<string, number>>((acc, r) => {
                     acc[r.target_id] = (acc[r.target_id] || 0) + 1;
@@ -253,15 +208,6 @@ export async function adminPublications(req: VercelRequest, res: VercelResponse)
             return res.status(200).json({
                 publications, pagination: { page, limit, total: count, totalPages: Math.ceil((count || 0) / limit) },
             });
-        } catch (err) { return serverError(res, err); }
-    }
-
-    if (req.method === 'DELETE') {
-        const { publication_id } = req.body;
-        if (!isValidUUID(publication_id)) return res.status(400).json({ error: 'Publicación inválida' });
-        try {
-            if (!await removePublication(user!.id, publication_id, 'otro', text(req.body.reason).slice(0, 500))) return res.status(404).json({ error: 'Publicación no encontrada' });
-            return res.status(200).json({ message: 'Publicación eliminada' });
         } catch (err) { return serverError(res, err); }
     }
 
@@ -289,10 +235,13 @@ export async function adminProfessorRequests(req: VercelRequest, res: VercelResp
     }
 
     if (req.method === 'PATCH') {
-        const { request_id, status, professor_name, department, career_id, nickname } = req.body;
+        const { request_id, status, ...form } = req.body ?? {};
         if (!request_id || !status) return res.status(400).json({ error: 'Faltan datos de la solicitud' });
         if (!['approved', 'rejected'].includes(status))
             return res.status(400).json({ error: 'Estado inválido' });
+        // Quien aprueba revisa y corrige los datos antes del alta
+        const professor = status === 'approved' ? professorValues(form) : null;
+        if (professor?.error) return res.status(400).json({ error: professor.error });
 
         try {
             const { data: request, error } = await supabaseAdmin.from('professor_requests')
@@ -301,15 +250,12 @@ export async function adminProfessorRequests(req: VercelRequest, res: VercelResp
             if (!request) return res.status(409).json({ error: 'Esa solicitud ya se atendió' });
 
             if (status === 'approved') {
-                const resolvedNickname = nickname !== undefined ? (nickname ? String(nickname).trim() : null) : (request.nickname || null);
-                const { error: insertError } = await supabaseAdmin.from('professors').insert({
-                    full_name: professor_name || request.professor_name,
-                    department: department || request.department,
-                    career_id: career_id || request.career_id,
-                    nickname: resolvedNickname,
-                    is_approved: true,
-                });
-                if (insertError) throw insertError;
+                const { error: insertError } = await supabaseAdmin.from('professors').insert(professor!.values);
+                if (insertError) {
+                    // Sin profesor no hay aprobación: la solicitud vuelve a quedar pendiente
+                    await supabaseAdmin.from('professor_requests').update({ status: 'pending', reviewed_by: null }).eq('id', request_id);
+                    throw insertError;
+                }
             }
             return res.status(200).json({ request });
         } catch (err) { return serverError(res, err); }
@@ -353,6 +299,14 @@ async function sendNotificationEmails(userIds: string[], message: string) {
     }
 }
 
+function subjectValues({ name, semester, credits }: Record<string, unknown>) {
+    const values = { name: text(name), semester: Number(semester), credits: Number(credits) || 0 };
+    if (!values.name || values.name.length > 120) return { values, error: 'Escribe el nombre de la materia, hasta 120 caracteres' };
+    if (!Number.isInteger(values.semester) || values.semester < 1 || values.semester > 12) return { values, error: 'El semestre va del 1 al 12' };
+    if (!Number.isInteger(values.credits) || values.credits < 0 || values.credits > 30) return { values, error: 'Los créditos van del 0 al 30' };
+    return { values };
+}
+
 // GET|POST|PATCH|DELETE /admin/subjects
 export async function adminSubjects(req: VercelRequest, res: VercelResponse) {
     const user = await getAuthUser(req);
@@ -370,35 +324,27 @@ export async function adminSubjects(req: VercelRequest, res: VercelResponse) {
     }
 
     if (req.method === 'POST') {
-        const { career_id, name, semester, credits } = req.body;
-        if (!career_id || !name || !semester) return res.status(400).json({ error: 'career_id, name y semester son requeridos' });
-        try {
-            const { data, error } = await supabaseAdmin.from('career_subjects')
-                .insert({ career_id, name: name.trim(), semester: Number(semester), credits: Number(credits) || 0 })
-                .select().single();
-            if (error) throw error;
-            return res.status(201).json({ subject: data });
-        } catch (err) { return serverError(res, err); }
+        const { values, error: invalid } = subjectValues(req.body ?? {});
+        if (invalid) return res.status(400).json({ error: invalid });
+        if (!isValidUUID(req.body.career_id)) return res.status(400).json({ error: 'Elige una carrera' });
+        const { data, error } = await supabaseAdmin.from('career_subjects').insert({ career_id: req.body.career_id, ...values }).select().single();
+        if (error) throw error;
+        return res.status(201).json({ subject: data });
     }
 
     if (req.method === 'PATCH') {
-        const { id, name, semester, credits } = req.body;
-        if (!id) return res.status(400).json({ error: 'Falta la materia' });
-        const updates: Record<string, unknown> = {};
-        if (name !== undefined) updates.name = name.trim();
-        if (semester !== undefined) updates.semester = Number(semester);
-        if (credits !== undefined) updates.credits = Number(credits);
-        if (Object.keys(updates).length === 0) return res.status(400).json({ error: 'No hay datos para actualizar' });
-        try {
-            const { data, error } = await supabaseAdmin.from('career_subjects').update(updates).eq('id', id).select().single();
-            if (error) throw error;
-            return res.status(200).json({ subject: data });
-        } catch (err) { return serverError(res, err); }
+        const { values, error: invalid } = subjectValues(req.body ?? {});
+        if (invalid) return res.status(400).json({ error: invalid });
+        if (!isValidUUID(req.body.id)) return res.status(400).json({ error: 'Falta la materia' });
+        const { data, error } = await supabaseAdmin.from('career_subjects').update(values).eq('id', req.body.id).select().maybeSingle();
+        if (error) throw error;
+        if (!data) return res.status(404).json({ error: 'Esa materia ya no existe' });
+        return res.status(200).json({ subject: data });
     }
 
     if (req.method === 'DELETE') {
         const id = req.query.id as string;
-        if (!id) return res.status(400).json({ error: 'Falta la materia' });
+        if (!isValidUUID(id)) return res.status(400).json({ error: 'Falta la materia' });
         try {
             const { error } = await supabaseAdmin.from('career_subjects').delete().eq('id', id);
             if (error) throw error;
@@ -407,6 +353,19 @@ export async function adminSubjects(req: VercelRequest, res: VercelResponse) {
     }
 
     return res.status(405).json({ error: 'Method not allowed' });
+}
+
+function professorValues({ full_name, email, department, career_id, is_approved, nickname }: Record<string, unknown>) {
+    const values = {
+        full_name: text(full_name), email: text(email) || null, department: text(department) || null,
+        career_id: career_id || null, is_approved: is_approved !== false, nickname: text(nickname) || null,
+    };
+    if (!values.full_name || values.full_name.length > 120) return { values, error: 'Escribe el nombre del profesor, hasta 120 caracteres' };
+    if ((values.nickname?.length ?? 0) > 40) return { values, error: 'El apodo va hasta 40 caracteres' };
+    if ((values.department?.length ?? 0) > 120) return { values, error: 'El departamento va hasta 120 caracteres' };
+    if (values.email && !/^\S+@\S+\.\S+$/.test(values.email)) return { values, error: 'Ese correo no es válido' };
+    if (values.career_id && !isValidUUID(values.career_id)) return { values, error: 'Carrera inválida' };
+    return { values };
 }
 
 // GET|POST|PATCH|DELETE /admin/professors
@@ -422,7 +381,7 @@ export async function adminProfessors(req: VercelRequest, res: VercelResponse) {
             let query = supabaseAdmin.from('professors')
                 .select(`*, career:careers(id, name)`, { count: 'exact' })
                 .order('full_name').range(offset, offset + limit - 1);
-            if (search) query = query.filter('full_name', 'imatch', accentPattern(search));
+            if (search) query = query.or(`full_name.imatch.${quoted(accentPattern(search))},nickname.imatch.${quoted(accentPattern(search))}`);
 
             const { data, error, count } = await query;
             if (error) throw error;
@@ -434,44 +393,26 @@ export async function adminProfessors(req: VercelRequest, res: VercelResponse) {
     }
 
     if (req.method === 'POST') {
-        const { full_name, email, department, career_id, is_approved, nickname } = req.body;
-        if (!full_name?.trim()) return res.status(400).json({ error: 'full_name es requerido' });
-        try {
-            const { data, error } = await supabaseAdmin.from('professors').insert({
-                full_name: full_name.trim(),
-                email: email?.trim() || null,
-                department: department?.trim() || null,
-                career_id: career_id || null,
-                is_approved: is_approved !== undefined ? !!is_approved : true,
-                nickname: nickname?.trim() || null,
-            }).select(`*, career:careers(id, name)`).single();
-            if (error) throw error;
-            return res.status(201).json({ professor: data });
-        } catch (err) { return serverError(res, err); }
+        const { values, error: invalid } = professorValues(req.body ?? {});
+        if (invalid) return res.status(400).json({ error: invalid });
+        const { data, error } = await supabaseAdmin.from('professors').insert(values).select(`*, career:careers(id, name)`).single();
+        if (error) throw error;
+        return res.status(201).json({ professor: data });
     }
 
     if (req.method === 'PATCH') {
-        const { id, full_name, email, department, career_id, is_approved, nickname } = req.body;
-        if (!id) return res.status(400).json({ error: 'id es requerido' });
-        const updates: Record<string, unknown> = {};
-        if (full_name !== undefined) updates.full_name = String(full_name).trim();
-        if (email !== undefined) updates.email = email ? String(email).trim() : null;
-        if (department !== undefined) updates.department = department ? String(department).trim() : null;
-        if (career_id !== undefined) updates.career_id = career_id || null;
-        if (is_approved !== undefined) updates.is_approved = !!is_approved;
-        if (nickname !== undefined) updates.nickname = nickname ? String(nickname).trim() : null;
-        if (Object.keys(updates).length === 0) return res.status(400).json({ error: 'No hay datos para actualizar' });
-        try {
-            const { data, error } = await supabaseAdmin.from('professors').update(updates).eq('id', id)
-                .select(`*, career:careers(id, name)`).single();
-            if (error) throw error;
-            return res.status(200).json({ professor: data });
-        } catch (err) { return serverError(res, err); }
+        const { values, error: invalid } = professorValues(req.body ?? {});
+        if (invalid) return res.status(400).json({ error: invalid });
+        if (!isValidUUID(req.body.id)) return res.status(400).json({ error: 'Falta el profesor' });
+        const { data, error } = await supabaseAdmin.from('professors').update(values).eq('id', req.body.id).select(`*, career:careers(id, name)`).maybeSingle();
+        if (error) throw error;
+        if (!data) return res.status(404).json({ error: 'Ese profesor ya no existe' });
+        return res.status(200).json({ professor: data });
     }
 
     if (req.method === 'DELETE') {
         const id = (req.query.id as string | undefined) || (req.body?.id as string | undefined);
-        if (!id) return res.status(400).json({ error: 'id es requerido' });
+        if (!isValidUUID(id)) return res.status(400).json({ error: 'Falta el profesor' });
         try {
             const { error } = await supabaseAdmin.from('professors').delete().eq('id', id);
             if (error) throw error;
@@ -489,25 +430,18 @@ export async function adminNotifications(req: VercelRequest, res: VercelResponse
     if (user.role !== 'sudo') return res.status(403).json({ error: 'Acceso denegado. Solo sudo puede enviar notificaciones globales.' });
 
     if (req.method === 'GET') {
-        const { data, error } = await supabaseAdmin.from('notifications')
-            .select('id, content, type, created_at').eq('type', 'system')
-            .order('created_at', { ascending: false }).limit(30);
+        const { data, error } = await supabaseAdmin.from('moderation_actions')
+            .select('id, reason, meta, created_at, moderator:profiles!moderation_actions_moderator_id_fkey(id, full_name)')
+            .eq('action_type', 'send_notice').order('created_at', { ascending: false }).limit(30);
         if (error) throw error;
-
-        const seen = new Set<string>();
-        const unique = (data || []).filter(n => {
-            const key = `${n.content}-${n.created_at.substring(0, 16)}`;
-            if (seen.has(key)) return false;
-            seen.add(key); return true;
-        });
-        return res.status(200).json({ notifications: unique });
+        return res.status(200).json({ notices: data });
     }
 
     if (req.method === 'POST') {
         const { message, target_type, career_id, user_id, user_email } = req.body;
-        if (!message?.trim()) return res.status(400).json({ error: 'El mensaje es requerido' });
+        if (!text(message) || text(message).length > 500) return res.status(400).json({ error: 'Escribe el aviso, hasta 500 caracteres' });
         if (!['global', 'career', 'user'].includes(target_type))
-            return res.status(400).json({ error: 'target_type debe ser global, career o user' });
+            return res.status(400).json({ error: 'Elige a quién le llega' });
 
         try {
             let userIds: string[] = [];
@@ -517,19 +451,19 @@ export async function adminNotifications(req: VercelRequest, res: VercelResponse
                 if (!resolvedId && user_email) {
                     const { data: profile } = await supabaseAdmin
                         .from('profiles').select('id').eq('email', String(user_email).toLowerCase()).maybeSingle();
-                    if (!profile) return res.status(404).json({ error: 'Usuario no encontrado con ese correo' });
+                    if (!profile) return res.status(404).json({ error: 'No hay ninguna cuenta con ese correo' });
                     resolvedId = profile.id;
                 }
-                if (!resolvedId) return res.status(400).json({ error: 'user_id o user_email es requerido' });
+                if (!resolvedId) return res.status(400).json({ error: 'Escribe el correo de la persona' });
                 userIds = [resolvedId];
             } else if (target_type === 'career') {
-                if (!career_id) return res.status(400).json({ error: 'career_id es requerido para target_type=career' });
+                if (!career_id) return res.status(400).json({ error: 'Elige una carrera' });
                 userIds = await activeUserIds(career_id);
             } else {
                 userIds = await activeUserIds();
             }
 
-            if (userIds.length === 0) return res.status(200).json({ sent: 0, message: 'No hay usuarios en ese destino' });
+            if (userIds.length === 0) return res.status(200).json({ sent: 0, message: 'No hay nadie a quien enviarlo' });
 
             const notifications = userIds.map(uid => ({
                 user_id: uid, type: 'system', title: message.trim(), body: '', content: message.trim(), is_read: false,
@@ -540,6 +474,12 @@ export async function adminNotifications(req: VercelRequest, res: VercelResponse
                 const { error } = await supabaseAdmin.from('notifications').insert(notifications.slice(i, i + CHUNK));
                 if (error) throw error;
             }
+
+            await logAction({
+                moderatorId: user.id, action: 'send_notice', reason: text(message),
+                targetUserId: target_type === 'user' ? userIds[0] : undefined,
+                meta: { target: target_type, career_id: target_type === 'career' ? career_id : undefined, sent: userIds.length },
+            });
 
             // Enviar emails en background
             background(sendNotificationEmails(userIds, message.trim()));
@@ -559,31 +499,28 @@ export async function adminNotifications(req: VercelRequest, res: VercelResponse
 }
 
 // GET|PATCH /admin/nickname-suggestions
-// GET: list pending suggestions (optional ?status=approved|rejected|pending, default pending)
-// PATCH: { id, action: 'approve'|'reject' }. Approve copies nickname to professor.
+// GET: sugerencias paginadas (?status=, por defecto pending)
+// PATCH: { id, action: 'approve'|'reject' }. Al aprobar, el apodo pasa al profesor.
 export async function adminNicknameSuggestions(req: VercelRequest, res: VercelResponse) {
     const user = await getAuthUser(req);
     if (!requireAdmin(user)) return res.status(403).json({ error: 'Se requieren permisos de administrador' });
 
     if (req.method === 'GET') {
         const status = (req.query.status as string) || 'pending';
-        const professor_id = req.query.professor_id as string | undefined;
+        const page = paging(req);
         try {
-            let q = supabaseAdmin.from('professor_nickname_suggestions')
-                .select('id, professor_id, suggested_by, nickname, status, created_at, reviewed_at, professor:professors(id, full_name, nickname), suggester:profiles!suggested_by(id, full_name)')
-                .order('created_at', { ascending: false });
-            if (status !== 'all') q = q.eq('status', status);
-            if (professor_id) q = q.eq('professor_id', professor_id);
-            const { data, error } = await q;
+            const { data, error, count } = await supabaseAdmin.from('professor_nickname_suggestions')
+                .select('id, professor_id, nickname, status, created_at, professor:professors(id, full_name, nickname), suggester:profiles!suggested_by(id, full_name)', { count: 'exact' })
+                .eq('status', status).order('created_at', { ascending: false }).range(page.from, page.to);
             if (error) throw error;
-            return res.status(200).json({ suggestions: data });
+            return res.status(200).json({ suggestions: data, pagination: pageInfo(page, count) });
         } catch (err) { return serverError(res, err); }
     }
 
     if (req.method === 'PATCH') {
         const { id, action } = req.body as { id?: string; action?: 'approve' | 'reject' };
-        if (!id || !action) return res.status(400).json({ error: 'id y action son requeridos' });
-        if (action !== 'approve' && action !== 'reject') return res.status(400).json({ error: 'action inválida' });
+        if (!id || !action) return res.status(400).json({ error: 'Faltan datos de la sugerencia' });
+        if (action !== 'approve' && action !== 'reject') return res.status(400).json({ error: 'Acción inválida' });
 
         try {
             const { data: sugg, error: fetchErr } = await supabaseAdmin.from('professor_nickname_suggestions')
@@ -595,12 +532,12 @@ export async function adminNicknameSuggestions(req: VercelRequest, res: VercelRe
             const { error: updErr } = await supabaseAdmin.from('professor_nickname_suggestions')
                 .update({ status: newStatus, reviewed_by: user!.id, reviewed_at: new Date().toISOString() })
                 .eq('id', id);
-            if (updErr) return res.status(400).json({ error: updErr.message });
+            if (updErr) throw updErr;
 
             if (action === 'approve') {
                 const { error: profErr } = await supabaseAdmin.from('professors')
                     .update({ nickname: sugg.nickname }).eq('id', sugg.professor_id);
-                if (profErr) return res.status(400).json({ error: profErr.message });
+                if (profErr) throw profErr;
             }
 
             return res.status(200).json({ success: true, status: newStatus });

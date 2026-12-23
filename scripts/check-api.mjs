@@ -63,15 +63,15 @@ expect('no se manda el rol', await bruno('PATCH', `/profiles/${bruno.id}`, { rol
 expect('sí se guarda lo válido', await bruno('PATCH', `/profiles/${bruno.id}`, { bio: own.bio }), 200);
 
 // Avance académico
-const [s1, s2] = sql(`select id from career_subjects s where not exists (select 1 from user_subjects u where u.subject_id = s.id and u.user_id = '${ana.id}') limit 2`).split('\n');
-expect('varias materias a la vez', await ana('PATCH', '/subjects/user', { statuses: { [s1]: 'REPROBADA', [s2]: 'APROBADA' } }), 200);
-const progress = async who => Object.fromEntries((await who('GET', `/subjects/user?user_id=${ana.id}`)).user_subjects.map(s => [s.subject_id, s.status]));
+const [s1, s2] = sql(`select id from career_subjects s where not exists (select 1 from user_subjects u where u.subject_id = s.id and u.user_id = '${diego.id}') limit 2`).split('\n');
+expect('varias materias a la vez', await diego('PATCH', '/subjects/user', { statuses: { [s1]: 'REPROBADA', [s2]: 'APROBADA' } }), 200);
+const progress = async who => Object.fromEntries((await who('GET', `/subjects/user?user_id=${diego.id}`)).user_subjects.map(s => [s.subject_id, s.status]));
 const seen = await progress(bruno);
 check('las reprobadas no las ve nadie más', !(s1 in seen) && seen[s2] === 'APROBADA', seen);
-check('su dueño sí', (await progress(ana))[s1] === 'REPROBADA');
-expect('estado inventado', await ana('PATCH', '/subjects/user', { subject_id: s1, status: 'X' }), 400);
-await ana('PATCH', '/subjects/user', { statuses: { [s1]: 'NO_CURSADA', [s2]: 'NO_CURSADA' } });
-check('se restablecen', !(s2 in await progress(ana)));
+check('su dueño sí', (await progress(diego))[s1] === 'REPROBADA');
+expect('estado inventado', await diego('PATCH', '/subjects/user', { subject_id: s1, status: 'X' }), 400);
+await diego('PATCH', '/subjects/user', { statuses: { [s1]: 'NO_CURSADA', [s2]: 'NO_CURSADA' } });
+check('se restablecen', !(s2 in await progress(diego)));
 
 // Horarios
 const block = await bruno('POST', '/schedules', { day_of_week: 5, start_time: '21:00', end_time: '21:30', subject_name: tag });
@@ -150,15 +150,15 @@ expect('la foto real se publica', withPhoto, 201);
 await bruno('DELETE', `/publications/${withPhoto.publication?.id}`);
 
 // Moderación y administración
-for (const [method, path, body] of [['GET', '/admin/stats'], ['GET', '/admin/users'], ['PATCH', '/admin/users', { user_id: carla.id, role: 'sudo' }], ['GET', '/moderation/reports'], ['POST', `/moderation/users/${carla.id}/warn`, { category: 'spam', message: 'x' }], ['DELETE', '/admin/publications', { publication_id: post.id }]]) {
-    expect(`${method} ${path.replace(carla.id, ':id')} es del equipo`, await bruno(method, path, body), 403);
+for (const [method, path, body] of [['GET', '/admin/stats'], ['GET', '/admin/users'], ['PATCH', '/admin/users', { user_id: carla.id, role: 'sudo' }], ['GET', '/moderation/reports'], ['POST', `/moderation/users/${carla.id}/warn`, { category: 'spam', message: 'x' }], ['POST', `/moderation/publications/${post.id}/remove`, { category: 'otro' }], ['POST', '/admin/professors', { full_name: tag }]]) {
+    expect(`${method} ${path.replace(/[0-9a-f-]{36}/, ':id')} es del equipo`, await bruno(method, path, body), 403);
 }
 expect('admin no cambia roles', await diego('PATCH', '/admin/users', { user_id: carla.id, role: 'admin' }), 403);
 const mine = (await diego('GET', '/moderation/reports?limit=50')).reports.filter(r => [post.id, comment.id].includes(r.target_id));
 check('el reporte muestra lo reportado', mine.length === 2 && mine.every(r => r.target?.text === tag), mine);
 const logged = action => count(`moderation_actions where action_type = '${action}' and created_at >= '${started}'`);
-expect('resolver desde Admin', await diego('PATCH', '/admin/reports', { report_id: mine[0]?.id, status: 'resolved', resolution_note: 'prueba' }), 200);
-expect('resolver desde la app', await diego('PATCH', `/moderation/reports/${mine[1]?.id}`, { status: 'dismissed' }), 200);
+expect('resolver un reporte', await diego('PATCH', `/moderation/reports/${mine[0]?.id}`, { status: 'resolved', resolution_note: 'prueba' }), 200);
+expect('descartar un reporte', await diego('PATCH', `/moderation/reports/${mine[1]?.id}`, { status: 'dismissed' }), 200);
 expect('suspender', await ana('PATCH', '/admin/users', { user_id: carla.id, is_banned: true }), 200);
 check('queda en la bitácora', logged('ban_user') === 1);
 expect('la cuenta suspendida pierde el acceso', await carla('GET', '/publications'), 401);
@@ -167,9 +167,29 @@ check('sus comentarios dejan de verse', (await bruno('GET', `/publications/${pos
 expect('reactivar', await ana('PATCH', '/admin/users', { user_id: carla.id, is_banned: false }), 200);
 expect('volver a reportar', await carla('POST', '/reports', { report_type: 'publication', target_id: post.id, reason: 'Spam' }), 201);
 check('la red dice a quién sigo', (await bruno('GET', `/follows?type=following&user_id=${ana.id}`)).users?.every(u => typeof u.following === 'boolean'));
-expect('admin quita la publicación', await diego('DELETE', '/admin/publications', { publication_id: post.id }), 200);
+expect('admin quita la publicación', await diego('POST', `/moderation/publications/${post.id}/remove`, { category: 'otro' }), 200);
 check('sus reportes quedan atendidos', count(`reports where target_id = '${post.id}' and status = 'pending'`) === 0);
 check('también queda en la bitácora', logged('delete_publication') === 1);
+
+// Catálogos y avisos desde el panel
+const teacher = await ana('POST', '/admin/professors', { full_name: tag });
+expect('alta de profesor', teacher, 201);
+expect('sin nombre no se guarda', await ana('PATCH', '/admin/professors', { id: teacher.professor?.id, full_name: ' ' }), 400);
+expect('reseñar', await bruno('POST', '/professors/reviews', { professor_id: teacher.professor?.id, teaching_quality: 1, clarity: 1, student_treatment: 1, exam_difficulty: 1, comment: tag }), 201);
+const reviewId = sql(`select id from professor_reviews where comment = '${tag}'`);
+expect('reportar una reseña', await carla('POST', '/reports', { report_type: 'review', target_id: reviewId, reason: 'Acoso' }), 201);
+expect('retirar la reseña', await diego('POST', `/moderation/reviews/${reviewId}/remove`, { category: 'acoso' }), 200);
+check('su reporte queda atendido y el promedio se recalcula', sql(`select r.status || p.total_reviews from reports r, professors p where r.target_id = '${reviewId}' and p.id = '${teacher.professor?.id}'`) === 'resolved0');
+check('la bitácora no dice de quién era', sql(`select target_user_id is null from moderation_actions where target_content_id = '${reviewId}'`) === 't');
+expect('baja de profesor', await ana('DELETE', `/admin/professors?id=${teacher.professor?.id}`), 200);
+const career = sql('select id from careers limit 1');
+expect('semestre fuera de rango', await ana('POST', '/admin/subjects', { career_id: career, name: tag, semester: 40 }), 400);
+const subject = await ana('POST', '/admin/subjects', { career_id: career, name: tag, semester: 9, credits: 6 });
+expect('alta de materia', subject, 201);
+expect('baja de materia', await ana('DELETE', `/admin/subjects?id=${subject.subject?.id}`), 200);
+expect('aviso a una cuenta', await ana('POST', '/admin/notifications', { message: tag, target_type: 'user', user_id: bruno.id }), 201);
+check('el aviso queda en el historial', (await ana('GET', '/admin/notifications')).notices?.[0]?.reason === tag);
+
 const guessed = await ana('GET', `/admin/users?search=${encodeURIComponent('x,role.eq.sudo')}`);
 check('buscar cuentas no agrega filtros', guessed.status === 200 && guessed.users.length === 0, guessed);
 check('buscar por correo', (await ana('GET', '/admin/users?search=bruno@')).users?.length === 1);
@@ -179,7 +199,7 @@ check('el ranking no incluye al equipo', (await bruno('GET', '/rankings')).ranki
 
 // Solo se borra lo que creó esta corrida
 await new Promise(r => setTimeout(r, 800));
-sql(`delete from reports where target_id in ('${post.id}', '${comment.id}');
+sql(`delete from reports where target_id in ('${post.id}', '${comment.id}', '${reviewId}');
      delete from moderation_actions where created_at >= '${started}';
      delete from notifications where created_at >= '${started}';
      delete from tutoring_sessions where id = '${sid}';

@@ -21,8 +21,8 @@ import { subjectsIndex, subjectsUser } from '../server/routes/subjects';
 import { schedulesIndex, scheduleById } from '../server/routes/schedules';
 import { tutoringIndex, tutoringOfferById, tutoringSessions, tutoringSessionById } from '../server/routes/tutoring';
 import { settingsIndex } from '../server/routes/settings';
-import { adminStats, adminUsers, adminReports, adminPublications, adminProfessorRequests, adminNotifications, adminSubjects, adminProfessors, adminNicknameSuggestions } from '../server/routes/admin';
-import { moderationRemovePublication, moderationRemoveComment, moderationWarnUser, moderationStats, moderationReports, moderationResolveReport, moderationUserHistory, moderationLog } from '../server/routes/moderation.routes';
+import { adminStats, adminUsers, adminPublications, adminProfessorRequests, adminNotifications, adminSubjects, adminProfessors, adminNicknameSuggestions } from '../server/routes/admin';
+import { moderationRemovePublication, moderationRemoveComment, moderationRemoveReview, moderationWarnUser, moderationStats, moderationReports, moderationResolveReport, moderationUserHistory, moderationLog } from '../server/routes/moderation.routes';
 import { pushPublicKey, pushSubscribe } from '../server/routes/push';
 import { storiesFeed, storiesCreate, storiesDelete, storiesMarkViewed, storiesReact, storiesViewers } from '../server/routes/stories';
 
@@ -140,7 +140,6 @@ const routes: Route[] = [
     // Admin
     { pattern: ['admin', 'stats'], handler: adminStats },
     { pattern: ['admin', 'users'], handler: adminUsers },
-    { pattern: ['admin', 'reports'], handler: adminReports },
     { pattern: ['admin', 'publications'], handler: adminPublications },
     { pattern: ['admin', 'professor-requests'], handler: adminProfessorRequests },
     { pattern: ['admin', 'professors'], handler: adminProfessors },
@@ -154,6 +153,7 @@ const routes: Route[] = [
     { pattern: ['moderation', 'log'], handler: moderationLog },
     { pattern: ['moderation', 'publications', ':id', 'remove'], handler: moderationRemovePublication },
     { pattern: ['moderation', 'comments', ':id', 'remove'], handler: moderationRemoveComment },
+    { pattern: ['moderation', 'reviews', ':id', 'remove'], handler: moderationRemoveReview },
     { pattern: ['moderation', 'users', ':id', 'warn'], handler: moderationWarnUser },
     { pattern: ['moderation', 'users', ':id', 'history'], handler: moderationUserHistory },
     { pattern: ['moderation', 'reports', ':id'], handler: moderationResolveReport },

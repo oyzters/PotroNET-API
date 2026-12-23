@@ -1,7 +1,7 @@
 import { supabaseAdmin } from './supabase';
 
 type Action = 'delete_publication' | 'delete_comment' | 'warn_user' | 'ban_user' | 'unban_user'
-    | 'role_change' | 'delete_user' | 'resolve_report' | 'dismiss_report';
+    | 'role_change' | 'delete_user' | 'resolve_report' | 'dismiss_report' | 'delete_review' | 'send_notice';
 
 interface Entry {
     moderatorId: string;
