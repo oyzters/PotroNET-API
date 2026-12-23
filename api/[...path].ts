@@ -1,29 +1,30 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { cors } from '../server/lib/cors';
+import { getAuthUser } from '../server/lib/auth';
 import { rateLimit } from '../server/lib/rate-limit';
 
 // Route imports
 import { login, register, me, forgotPassword, resendVerification } from '../server/routes/auth';
 import { listCareers } from '../server/routes/careers';
-import { friendsIndex, friendById } from '../server/routes/friends';
-import { followsIndex, followStatus, followById } from '../server/routes/follows';
+import { followsIndex, followStatus, followById, friendsList } from '../server/routes/follows';
 import { rankingsIndex } from '../server/routes/rankings';
 import { messagesIndex, messagesByUser } from '../server/routes/messages';
-import { notificationsIndex } from '../server/routes/notifications';
+import { notificationsIndex, unreadCounts } from '../server/routes/notifications';
 import { professorsList, professorById, professorRequests, professorReviews, professorNicknameSuggestions } from '../server/routes/professors';
-import { profilesList, profileById } from '../server/routes/profiles';
-import { publicationsIndex, publicationById, publicationLike, publicationComments } from '../server/routes/publications';
+import { profileSuggestions, profileById } from '../server/routes/profiles';
+import { publicationsIndex, publicationById, publicationLike, publicationComments, publicationCommentById } from '../server/routes/publications';
 import { reportsIndex } from '../server/routes/reports';
-import { resourcesIndex } from '../server/routes/resources';
+import { resourcesIndex, resourceById } from '../server/routes/resources';
 import { uploadsSignedUrl } from '../server/routes/uploads';
 import { searchAll } from '../server/routes/search';
 import { subjectsIndex, subjectsUser } from '../server/routes/subjects';
 import { schedulesIndex, scheduleById } from '../server/routes/schedules';
-import { tutoringIndex, tutoringRequests, tutoringSessions, tutoringSessionById } from '../server/routes/tutoring';
+import { tutoringIndex, tutoringOfferById, tutoringSessions, tutoringSessionById } from '../server/routes/tutoring';
 import { settingsIndex } from '../server/routes/settings';
-import { adminStats, adminUsers, adminReports, adminPublications, adminProfessorRequests, adminNotifications, adminSubjects, adminProfessors, adminNicknameSuggestions } from '../server/routes/admin';
-import { moderationRemovePublication, moderationRemoveComment, moderationWarnUser, moderationStats, moderationReports, moderationResolveReport, moderationUserHistory, moderationLog } from '../server/routes/moderation.routes';
+import { adminStats, adminUsers, adminPublications, adminProfessorRequests, adminNotifications, adminSubjects, adminProfessors, adminNicknameSuggestions } from '../server/routes/admin';
+import { moderationRemovePublication, moderationRemoveComment, moderationRemoveReview, moderationWarnUser, moderationStats, moderationReports, moderationResolveReport, moderationUserHistory, moderationLog } from '../server/routes/moderation.routes';
 import { pushPublicKey, pushSubscribe } from '../server/routes/push';
+import { storiesFeed, storiesCreate, storiesDelete, storiesMarkViewed, storiesReact, storiesViewers } from '../server/routes/stories';
 
 // Health check handler
 function health(_req: VercelRequest, res: VercelResponse) {
@@ -32,6 +33,9 @@ function health(_req: VercelRequest, res: VercelResponse) {
         version: '1.0.0', timestamp: new Date().toISOString(),
     });
 }
+
+// Todo lo demás pide sesión: PotroNET es solo para la comunidad
+const PUBLIC = new Set(['health', 'auth', 'careers', 'push']);
 
 // Route definitions: [pattern, handler]
 // Patterns with :param are matched dynamically
@@ -56,11 +60,8 @@ const routes: Route[] = [
     // Careers
     { pattern: ['careers'], handler: listCareers },
 
-    // Friends (legacy)
-    { pattern: ['friends'], handler: friendsIndex },
-    { pattern: ['friends', ':id'], handler: friendById },
-
     // Follows
+    { pattern: ['follows', 'friends'], handler: friendsList },
     { pattern: ['follows', 'status', ':userId'], handler: followStatus },
     { pattern: ['follows'], handler: followsIndex },
     { pattern: ['follows', ':userId'], handler: followById },
@@ -74,6 +75,7 @@ const routes: Route[] = [
 
     // Notifications
     { pattern: ['notifications'], handler: notificationsIndex },
+    { pattern: ['unread'], handler: unreadCounts },
 
     // Push notifications (Web Push)
     { pattern: ['push', 'public-key'], handler: pushPublicKey },
@@ -87,20 +89,30 @@ const routes: Route[] = [
     { pattern: ['professors', ':id', 'nickname-suggestions'], handler: professorNicknameSuggestions },
 
     // Profiles
-    { pattern: ['profiles'], handler: profilesList },
+    { pattern: ['profiles', 'suggestions'], handler: profileSuggestions },
     { pattern: ['profiles', ':id'], handler: profileById },
 
     // Publications (specific routes before parameterized)
     { pattern: ['publications', ':id', 'likes'], handler: publicationLike },
+    { pattern: ['publications', ':id', 'comments', ':commentId'], handler: publicationCommentById },
     { pattern: ['publications', ':id', 'comments'], handler: publicationComments },
     { pattern: ['publications'], handler: publicationsIndex },
     { pattern: ['publications', ':id'], handler: publicationById },
+
+    // Stories
+    { pattern: ['stories', 'feed'], handler: storiesFeed },
+    { pattern: ['stories', ':id', 'view'], handler: (req, res, id) => storiesMarkViewed(req, res, id) },
+    { pattern: ['stories', ':id', 'react'], handler: (req, res, id) => storiesReact(req, res, id) },
+    { pattern: ['stories', ':id', 'viewers'], handler: (req, res, id) => storiesViewers(req, res, id) },
+    { pattern: ['stories'], handler: storiesCreate },
+    { pattern: ['stories', ':id'], handler: (req, res, id) => storiesDelete(req, res, id) },
 
     // Reports
     { pattern: ['reports'], handler: reportsIndex },
 
     // Resources
     { pattern: ['resources'], handler: resourcesIndex },
+    { pattern: ['resources', ':id'], handler: resourceById },
 
     // Uploads (direct-to-R2 signed URLs)
     { pattern: ['uploads', 'signed-url'], handler: uploadsSignedUrl },
@@ -122,13 +134,12 @@ const routes: Route[] = [
     // Tutoring
     { pattern: ['tutoring', 'sessions', ':id'], handler: tutoringSessionById },
     { pattern: ['tutoring', 'sessions'], handler: tutoringSessions },
-    { pattern: ['tutoring', 'requests'], handler: tutoringRequests },
     { pattern: ['tutoring'], handler: tutoringIndex },
+    { pattern: ['tutoring', ':id'], handler: tutoringOfferById },
 
     // Admin
     { pattern: ['admin', 'stats'], handler: adminStats },
     { pattern: ['admin', 'users'], handler: adminUsers },
-    { pattern: ['admin', 'reports'], handler: adminReports },
     { pattern: ['admin', 'publications'], handler: adminPublications },
     { pattern: ['admin', 'professor-requests'], handler: adminProfessorRequests },
     { pattern: ['admin', 'professors'], handler: adminProfessors },
@@ -142,6 +153,7 @@ const routes: Route[] = [
     { pattern: ['moderation', 'log'], handler: moderationLog },
     { pattern: ['moderation', 'publications', ':id', 'remove'], handler: moderationRemovePublication },
     { pattern: ['moderation', 'comments', ':id', 'remove'], handler: moderationRemoveComment },
+    { pattern: ['moderation', 'reviews', ':id', 'remove'], handler: moderationRemoveReview },
     { pattern: ['moderation', 'users', ':id', 'warn'], handler: moderationWarnUser },
     { pattern: ['moderation', 'users', ':id', 'history'], handler: moderationUserHistory },
     { pattern: ['moderation', 'reports', ':id'], handler: moderationResolveReport },
@@ -208,6 +220,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     try {
+        if (!PUBLIC.has(pathSegments[0]) && !await getAuthUser(req)) return res.status(401).json({ error: 'No autenticado' });
         await matched.handler(req, res, ...matched.params);
     } catch (err) {
         console.error(`Error in /api/${pathSegments.join('/')}:`, err);

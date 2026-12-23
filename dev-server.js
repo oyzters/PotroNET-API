@@ -3,8 +3,12 @@ const express = require('express');
 const path = require('path');
 const fs = require('fs');
 
-// Load .env
-require('dotenv').config();
+// Si existe .env.local (lo genera scripts/local-db.sh) se usa SOLO ese archivo, para
+// que desarrollo no herede credenciales de producción desde .env.
+const localEnv = path.join(__dirname, '.env.local');
+const envFile = fs.existsSync(localEnv) ? localEnv : path.join(__dirname, '.env');
+require('dotenv').config({ path: envFile, quiet: true });
+console.log(`Variables: ${path.basename(envFile)}`);
 
 const app = express();
 const PORT = 3000;

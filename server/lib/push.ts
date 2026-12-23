@@ -7,6 +7,7 @@ export type PushType =
     | 'message'
     | 'like'
     | 'comment'
+    | 'mention'
     | 'tutoring'
     | 'system'
     | 'moderation'
@@ -18,6 +19,7 @@ const TYPE_TO_PREF: Record<PushType, string> = {
     message: 'push_messages',
     like: 'push_likes',
     comment: 'push_comments',
+    mention: 'push_comments',
     tutoring: 'push_tutoring',
     system: 'push_system',
     moderation: 'push_moderation',
@@ -89,7 +91,7 @@ export async function sendPush(
         // Intentionally omit `icon` — Android renders the manifest PWA icon
         // for attribution; setting a second icon shows it on the right.
         ...(payload.icon ? { icon: payload.icon } : {}),
-        badge: payload.badge || '/favicon.png',
+        badge: payload.badge || '/brand/badge-96.png',
         tag: payload.tag || type,
         data: payload.data || {},
     });

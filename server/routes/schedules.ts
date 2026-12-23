@@ -1,6 +1,8 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser } from '../lib/auth';
-import { createSupabaseClient, supabaseAdmin } from '../lib/supabase';
+import { serverError } from '../lib/http';
+import { supabaseAdmin } from '../lib/supabase';
+import { isValidUUID } from '../lib/validate';
 
 const VALID_COLORS = ['blue', 'emerald', 'amber', 'red', 'violet', 'pink', 'cyan', 'orange'];
 const TIME_REGEX = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/;
@@ -19,34 +21,34 @@ function validatePayload(body: Record<string, unknown>, partial = false): string
     const required = ['day_of_week', 'start_time', 'end_time', 'subject_name'] as const;
     if (!partial) {
         for (const k of required) {
-            if (body[k] === undefined || body[k] === null || body[k] === '') return `${k} es requerido`;
+            if (body[k] === undefined || body[k] === null || body[k] === '') return 'Escribe la materia, el día y las horas';
         }
     }
 
     if (body.day_of_week !== undefined) {
         const d = Number(body.day_of_week);
-        if (!Number.isInteger(d) || d < 1 || d > 5) return 'day_of_week debe ser 1..5 (Lun–Vie)';
+        if (!Number.isInteger(d) || d < 1 || d > 5) return 'Elige un día de lunes a viernes';
     }
     if (body.start_time !== undefined && typeof body.start_time === 'string' && !TIME_REGEX.test(body.start_time))
-        return 'start_time debe tener formato HH:MM';
+        return 'Elige la hora de inicio';
     if (body.end_time !== undefined && typeof body.end_time === 'string' && !TIME_REGEX.test(body.end_time))
-        return 'end_time debe tener formato HH:MM';
+        return 'Elige la hora de fin';
     if (body.start_time && body.end_time) {
         if (timeToMinutes(body.start_time as string) >= timeToMinutes(body.end_time as string))
-            return 'end_time debe ser mayor que start_time';
+            return 'La hora de fin debe ser después de la de inicio';
     }
     if (body.subject_name !== undefined && typeof body.subject_name === 'string' && body.subject_name.trim().length === 0)
-        return 'subject_name no puede estar vacío';
+        return 'Escribe la materia';
     if (body.subject_name !== undefined && typeof body.subject_name === 'string' && body.subject_name.length > 120)
-        return 'subject_name demasiado largo (máx 120)';
+        return 'La materia acepta hasta 120 caracteres';
     if (body.color !== undefined && typeof body.color === 'string' && !VALID_COLORS.includes(body.color))
-        return `color debe ser uno de: ${VALID_COLORS.join(', ')}`;
+        return 'Color inválido';
     if (body.classroom !== undefined && typeof body.classroom === 'string' && body.classroom.length > 60)
-        return 'classroom demasiado largo (máx 60)';
+        return 'El salón acepta hasta 60 caracteres';
     if (body.professor !== undefined && typeof body.professor === 'string' && body.professor.length > 120)
-        return 'professor demasiado largo (máx 120)';
+        return 'El profesor acepta hasta 120 caracteres';
     if (body.notes !== undefined && typeof body.notes === 'string' && body.notes.length > 300)
-        return 'notes demasiado largo (máx 300)';
+        return 'La nota acepta hasta 300 caracteres';
     return null;
 }
 
@@ -75,7 +77,7 @@ async function hasOverlap(
 export async function schedulesIndex(req: VercelRequest, res: VercelResponse) {
     if (req.method === 'GET') {
         const user_id = req.query.user_id as string;
-        if (!user_id) return res.status(400).json({ error: 'user_id es requerido' });
+        if (!isValidUUID(user_id)) return res.status(400).json({ error: 'Persona inválida' });
 
         try {
             // Visibility (admin client para leer siempre la config)
@@ -83,15 +85,13 @@ export async function schedulesIndex(req: VercelRequest, res: VercelResponse) {
                 .from('profiles').select('schedule_visibility').eq('id', user_id).single();
             const visibility = profile?.schedule_visibility || 'public';
 
-            // Lectura con cliente del usuario autenticado → RLS filtra según follow/visibility
-            const supabase = createSupabaseClient(req.headers.authorization);
-            const { data, error } = await supabase
+            const { data, error } = await supabaseAdmin
                 .from('user_schedule')
                 .select('*')
                 .eq('user_id', user_id)
                 .order('day_of_week').order('start_time');
 
-            if (error) return res.status(400).json({ error: error.message });
+            if (error) throw error;
 
             const me = await getAuthUser(req);
             const isOwner = me?.id === user_id;
@@ -117,7 +117,7 @@ export async function schedulesIndex(req: VercelRequest, res: VercelResponse) {
                 visibility,
                 blocked,
             });
-        } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+        } catch (err) { return serverError(res, err); }
     }
 
     if (req.method === 'POST') {
@@ -133,12 +133,11 @@ export async function schedulesIndex(req: VercelRequest, res: VercelResponse) {
         const end = normalizeTime(body.end_time);
 
         if (await hasOverlap(user.id, day, start, end)) {
-            return res.status(409).json({ error: 'Ese horario se solapa con otra clase' });
+            return res.status(409).json({ error: 'Ya tienes otra clase a esa hora' });
         }
 
         try {
-            const supabase = createSupabaseClient(req.headers.authorization);
-            const { data, error } = await supabase.from('user_schedule').insert({
+            const { data, error } = await supabaseAdmin.from('user_schedule').insert({
                 user_id: user.id,
                 day_of_week: day,
                 start_time: start,
@@ -149,9 +148,9 @@ export async function schedulesIndex(req: VercelRequest, res: VercelResponse) {
                 color: body.color ? String(body.color) : 'blue',
                 notes: body.notes ? String(body.notes).trim() : null,
             }).select('*').single();
-            if (error) return res.status(400).json({ error: error.message });
+            if (error) throw error;
             return res.status(201).json({ schedule: data });
-        } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+        } catch (err) { return serverError(res, err); }
     }
 
     return res.status(405).json({ error: 'Method not allowed' });
@@ -161,6 +160,7 @@ export async function schedulesIndex(req: VercelRequest, res: VercelResponse) {
 export async function scheduleById(req: VercelRequest, res: VercelResponse, id: string) {
     const user = await getAuthUser(req);
     if (!user) return res.status(401).json({ error: 'No autenticado' });
+    if (!isValidUUID(id)) return res.status(400).json({ error: 'Clase inválida' });
 
     if (req.method === 'PATCH') {
         const body = req.body ?? {};
@@ -191,25 +191,23 @@ export async function scheduleById(req: VercelRequest, res: VercelResponse, id: 
             const finalStart = (updates.start_time as string | undefined) ?? existing.start_time;
             const finalEnd = (updates.end_time as string | undefined) ?? existing.end_time;
             if (timeToMinutes(finalStart) >= timeToMinutes(finalEnd))
-                return res.status(400).json({ error: 'end_time debe ser mayor que start_time' });
+                return res.status(400).json({ error: 'La hora de fin debe ser después de la de inicio' });
             if (await hasOverlap(user.id, finalDay, finalStart, finalEnd, id))
-                return res.status(409).json({ error: 'Ese horario se solapa con otra clase' });
+                return res.status(409).json({ error: 'Ya tienes otra clase a esa hora' });
 
-            const supabase = createSupabaseClient(req.headers.authorization);
-            const { data, error } = await supabase
+            const { data, error } = await supabaseAdmin
                 .from('user_schedule').update(updates).eq('id', id).select('*').single();
-            if (error) return res.status(400).json({ error: error.message });
+            if (error) throw error;
             return res.status(200).json({ schedule: data });
-        } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+        } catch (err) { return serverError(res, err); }
     }
 
     if (req.method === 'DELETE') {
         try {
-            const supabase = createSupabaseClient(req.headers.authorization);
-            const { error } = await supabase.from('user_schedule').delete().eq('id', id);
-            if (error) return res.status(400).json({ error: error.message });
+            const { error } = await supabaseAdmin.from('user_schedule').delete().eq('id', id).eq('user_id', user.id);
+            if (error) throw error;
             return res.status(200).json({ success: true });
-        } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+        } catch (err) { return serverError(res, err); }
     }
 
     return res.status(405).json({ error: 'Method not allowed' });

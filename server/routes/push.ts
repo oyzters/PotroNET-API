@@ -26,6 +26,9 @@ export async function pushSubscribe(req: VercelRequest, res: VercelResponse) {
             return res.status(400).json({ error: 'endpoint, keys.p256dh y keys.auth son requeridos' });
         }
 
+        // El dispositivo recibe avisos de una sola cuenta: la última que entró
+        await admin.from('push_subscriptions').delete().eq('endpoint', endpoint).neq('user_id', user.id);
+
         const userAgent = (req.headers['user-agent'] as string | undefined) ?? null;
 
         const { error } = await admin
@@ -42,7 +45,7 @@ export async function pushSubscribe(req: VercelRequest, res: VercelResponse) {
                 { onConflict: 'user_id,endpoint' }
             );
 
-        if (error) return res.status(400).json({ error: error.message });
+        if (error) throw error;
         return res.status(201).json({ ok: true });
     }
 
@@ -56,7 +59,7 @@ export async function pushSubscribe(req: VercelRequest, res: VercelResponse) {
             .eq('user_id', user.id)
             .eq('endpoint', endpoint);
 
-        if (error) return res.status(400).json({ error: error.message });
+        if (error) throw error;
         return res.status(200).json({ ok: true });
     }
 
