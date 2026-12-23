@@ -1,162 +1,154 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser } from '../lib/auth';
-import { createSupabaseClient, supabaseAdmin } from '../lib/supabase';
+import { pageInfo, paging, text } from '../lib/http';
+import { validateContent } from '../lib/moderation';
+import { accentPattern, quoted } from '../lib/search';
+import { supabaseAdmin } from '../lib/supabase';
+import { isValidUUID } from '../lib/validate';
 
-// GET /professors
+const PROFESSOR = 'id, full_name, nickname, department, career_id, avg_rating, total_reviews, career:careers(id, name)';
+// Nunca incluye user_id: las reseñas son anónimas
+const REVIEW = 'id, teaching_quality, clarity, student_treatment, exam_difficulty, overall_rating, qualities, weaknesses, comment, subject_name, created_at';
+const RATINGS = ['teaching_quality', 'clarity', 'student_treatment', 'exam_difficulty'] as const;
+const QUALITIES = ['explica claramente', 'domina la materia', 'accesible para dudas', 'clases dinámicas', 'puntual', 'justo al evaluar', 'motiva al estudiante', 'material de apoyo'];
+const WEAKNESSES = ['evalúa muy difícil', 'poca disponibilidad', 'mala organización', 'clases aburridas', 'impuntual', 'injusto al calificar', 'no responde dudas', 'material insuficiente'];
+const MAX_NICKNAME = 40;
+
+// GET /professors?career_id=&search=&sort=&rated=
 export async function professorsList(req: VercelRequest, res: VercelResponse) {
     if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
+    const page = paging(req);
+    const { career_id, sort = 'rating' } = req.query;
+    const search = text(req.query.search).slice(0, 80);
 
-    try {
-        const supabase = createSupabaseClient(req.headers.authorization);
-        const career_id = req.query.career_id as string;
-        const search = req.query.search as string;
-        const sort = req.query.sort as string || 'rating';
-        const page = parseInt(req.query.page as string) || 1;
-        const limit = parseInt(req.query.limit as string) || 20;
-        const offset = (page - 1) * limit;
+    let query = supabaseAdmin.from('professors').select(PROFESSOR, { count: 'exact' }).eq('is_approved', true);
+    if (career_id) {
+        if (!isValidUUID(career_id)) return res.status(400).json({ error: 'Carrera inválida' });
+        query = query.eq('career_id', career_id);
+    }
+    if (search) {
+        const pattern = quoted(accentPattern(search));
+        query = query.or(`full_name.imatch.${pattern},nickname.imatch.${pattern}`);
+    }
+    if (req.query.rated) query = query.gt('total_reviews', 0);
+    // A igual calificación va primero quien tiene más reseñas
+    if (sort === 'rating') query = query.order('avg_rating', { ascending: false }).order('total_reviews', { ascending: false });
+    else if (sort === 'reviews') query = query.order('total_reviews', { ascending: false });
 
-        let query = supabase.from('professors').select(`*, career:careers(id, name)`, { count: 'exact' }).eq('is_approved', true);
-        if (career_id) query = query.eq('career_id', career_id);
-        if (search) query = query.ilike('full_name', `%${search}%`);
-
-        if (sort === 'rating') query = query.order('avg_rating', { ascending: false });
-        else if (sort === 'reviews') query = query.order('total_reviews', { ascending: false });
-        else query = query.order('full_name');
-
-        const { data, error, count } = await query.range(offset, offset + limit - 1);
-        if (error) return res.status(400).json({ error: error.message });
-
-        return res.status(200).json({
-            professors: data,
-            pagination: { page, limit, total: count, totalPages: Math.ceil((count || 0) / limit) },
-        });
-    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    const { data, error, count } = await query.order('full_name').order('id').range(page.from, page.to);
+    if (error) throw error;
+    return res.status(200).json({ professors: data, pagination: pageInfo(page, count) });
 }
+
+const top = (values: string[]) => {
+    const counts = new Map<string, number>();
+    for (const value of values) counts.set(value, (counts.get(value) ?? 0) + 1);
+    return [...counts].sort((a, b) => b[1] - a[1]).slice(0, 5);
+};
 
 // GET /professors/:id
 export async function professorById(req: VercelRequest, res: VercelResponse, id: string) {
     if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
+    if (!isValidUUID(id)) return res.status(400).json({ error: 'Profesor inválido' });
 
-    try {
-        const supabase = createSupabaseClient(req.headers.authorization);
-        const { data: professor, error } = await supabase
-            .from('professors').select(`*, career:careers(id, name)`).eq('id', id).eq('is_approved', true).single();
-        if (error || !professor) return res.status(404).json({ error: 'Profesor no encontrado' });
+    const [professor, reviews] = await Promise.all([
+        supabaseAdmin.from('professors').select(PROFESSOR).eq('id', id).eq('is_approved', true).maybeSingle(),
+        supabaseAdmin.from('professor_reviews').select(REVIEW).eq('professor_id', id).order('created_at', { ascending: false }),
+    ]);
+    if (professor.error) throw professor.error;
+    if (reviews.error) throw reviews.error;
+    if (!professor.data) return res.status(404).json({ error: 'Profesor no encontrado' });
 
-        const { data: reviews } = await supabase
-            .from('professor_reviews')
-            .select('id, teaching_quality, clarity, student_treatment, exam_difficulty, overall_rating, qualities, weaknesses, comment, subject_name, created_at')
-            .eq('professor_id', id).order('created_at', { ascending: false });
-
-        const qualityCounts: Record<string, number> = {};
-        const weaknessCounts: Record<string, number> = {};
-        reviews?.forEach(r => {
-            r.qualities?.forEach((q: string) => { qualityCounts[q] = (qualityCounts[q] || 0) + 1; });
-            r.weaknesses?.forEach((w: string) => { weaknessCounts[w] = (weaknessCounts[w] || 0) + 1; });
-        });
-
-        return res.status(200).json({
-            professor, reviews: reviews || [],
-            aggregated: {
-                topQualities: Object.entries(qualityCounts).sort((a, b) => b[1] - a[1]).slice(0, 5),
-                topWeaknesses: Object.entries(weaknessCounts).sort((a, b) => b[1] - a[1]).slice(0, 5),
-            },
-        });
-    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    return res.status(200).json({
+        professor: professor.data, reviews: reviews.data,
+        aggregated: {
+            topQualities: top(reviews.data.flatMap(r => r.qualities ?? [])),
+            topWeaknesses: top(reviews.data.flatMap(r => r.weaknesses ?? [])),
+        },
+    });
 }
 
-// GET|POST /professors/requests
+// POST /professors/requests — pedir que se agregue a alguien
 export async function professorRequests(req: VercelRequest, res: VercelResponse) {
+    if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
     const user = await getAuthUser(req);
     if (!user) return res.status(401).json({ error: 'No autenticado' });
 
-    if (req.method === 'GET') {
-        try {
-            const supabase = createSupabaseClient(req.headers.authorization);
-            const { data, error } = await supabase
-                .from('professor_requests').select('*').eq('requested_by', user.id).order('created_at', { ascending: false });
-            if (error) return res.status(400).json({ error: error.message });
-            return res.status(200).json({ requests: data });
-        } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    const { career_id } = req.body ?? {};
+    const name = text(req.body?.professor_name);
+    const department = text(req.body?.department);
+    const reason = text(req.body?.reason);
+    const nickname = text(req.body?.nickname);
+    if (name.length < 3 || name.length > 120) return res.status(400).json({ error: 'Escribe el nombre completo' });
+    if (nickname.length > MAX_NICKNAME) return res.status(400).json({ error: `El apodo acepta hasta ${MAX_NICKNAME} caracteres` });
+    if (department.length > 120 || reason.length > 500) return res.status(400).json({ error: 'El departamento acepta hasta 120 caracteres y el comentario hasta 500' });
+    if (career_id && !isValidUUID(career_id)) return res.status(400).json({ error: 'Carrera inválida' });
+    if (nickname) {
+        const moderation = validateContent(nickname);
+        if (!moderation.valid) return res.status(400).json({ error: moderation.reason });
     }
 
-    if (req.method === 'POST') {
-        const { professor_name, department, career_id, reason } = req.body;
-        if (!professor_name) return res.status(400).json({ error: 'professor_name is required' });
-
-        try {
-            const supabase = createSupabaseClient(req.headers.authorization);
-            const { data, error } = await supabase
-                .from('professor_requests')
-                .insert({ requested_by: user.id, professor_name, department: department || '', career_id: career_id || null, reason: reason || '' })
-                .select().single();
-            if (error) return res.status(400).json({ error: error.message });
-            return res.status(201).json({ request: data });
-        } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
-    }
-
-    return res.status(405).json({ error: 'Method not allowed' });
+    const { data, error } = await supabaseAdmin.from('professor_requests')
+        .insert({ requested_by: user.id, professor_name: name, department, career_id: career_id || null, reason, nickname: nickname || null })
+        .select('id').single();
+    if (error) throw error;
+    return res.status(201).json({ request: data });
 }
 
-// GET|POST|PUT /professors/reviews
-const VALID_QUALITIES = ['explica claramente', 'domina la materia', 'accesible para dudas', 'clases dinámicas', 'puntual', 'justo al evaluar', 'motiva al estudiante', 'material de apoyo'];
-const VALID_WEAKNESSES = ['evalúa muy difícil', 'poca disponibilidad', 'mala organización', 'clases aburridas', 'impuntual', 'injusto al calificar', 'no responde dudas', 'material insuficiente'];
+// POST /professors/:id/nickname-suggestions
+export async function professorNicknameSuggestions(req: VercelRequest, res: VercelResponse, id: string) {
+    if (req.method !== 'POST') return res.status(405).json({ error: 'Method not allowed' });
+    const user = await getAuthUser(req);
+    if (!user) return res.status(401).json({ error: 'No autenticado' });
+    if (!isValidUUID(id)) return res.status(400).json({ error: 'Profesor inválido' });
 
-function buildReviewPayload(body: Record<string, unknown>, userId: string) {
-    const { professor_id, teaching_quality, clarity, student_treatment, exam_difficulty, qualities, weaknesses, comment, subject_name } = body as Record<string, unknown>;
-    if (!professor_id) throw new Error('professor_id is required');
-    const ratings = [teaching_quality, clarity, student_treatment, exam_difficulty] as number[];
-    for (const r of ratings) { if (r === undefined || r < 0 || r > 5) throw new Error('All ratings must be between 0 and 5'); }
-    const overall_rating = parseFloat((ratings.reduce((a, b) => a + b, 0) / ratings.length).toFixed(2));
-    const cleanQualities = Array.isArray(qualities) ? (qualities as string[]).filter(q => VALID_QUALITIES.includes(q)) : [];
-    const cleanWeaknesses = Array.isArray(weaknesses) ? (weaknesses as string[]).filter(w => VALID_WEAKNESSES.includes(w)) : [];
-    return {
-        professor_id, user_id: userId, teaching_quality, clarity, student_treatment, exam_difficulty,
-        overall_rating, qualities: cleanQualities, weaknesses: cleanWeaknesses,
-        comment: (comment as string)?.trim() || '', subject_name: subject_name || '',
-    };
+    const nickname = text(req.body?.nickname);
+    if (!nickname || nickname.length > MAX_NICKNAME) return res.status(400).json({ error: `Escribe un apodo de hasta ${MAX_NICKNAME} caracteres` });
+    const moderation = validateContent(nickname);
+    if (!moderation.valid) return res.status(400).json({ error: moderation.reason });
+
+    const { error } = await supabaseAdmin.from('professor_nickname_suggestions')
+        .insert({ professor_id: id, suggested_by: user.id, nickname });
+    if (error?.code === '23505') return res.status(409).json({ error: 'Ya sugeriste este apodo' });
+    if (error?.code === '23503') return res.status(404).json({ error: 'Profesor no encontrado' });
+    if (error) throw error;
+    return res.status(201).json({ message: 'Sugerencia enviada' });
 }
 
+// GET|POST|PUT /professors/reviews — la reseña propia
 export async function professorReviews(req: VercelRequest, res: VercelResponse) {
     const user = await getAuthUser(req);
     if (!user) return res.status(401).json({ error: 'No autenticado' });
+    if (!['GET', 'POST', 'PUT'].includes(req.method ?? '')) return res.status(405).json({ error: 'Method not allowed' });
+
+    const professorId = req.method === 'GET' ? req.query.professor_id : req.body?.professor_id;
+    if (!isValidUUID(professorId)) return res.status(400).json({ error: 'Profesor inválido' });
 
     if (req.method === 'GET') {
-        const { professor_id } = req.query;
-        if (!professor_id) return res.status(400).json({ error: 'professor_id is required' });
-        const { data } = await supabaseAdmin.from('professor_reviews').select('*').eq('professor_id', professor_id).eq('user_id', user.id).single();
-        return res.status(200).json({ review: data || null });
+        const { data, error } = await supabaseAdmin.from('professor_reviews').select(REVIEW)
+            .eq('professor_id', professorId).eq('user_id', user.id).maybeSingle();
+        if (error) throw error;
+        return res.status(200).json({ review: data });
     }
 
-    if (req.method === 'POST') {
-        try {
-            const { data: existing } = await supabaseAdmin.from('professor_reviews').select('id').eq('professor_id', req.body.professor_id).eq('user_id', user.id).single();
-            if (existing) return res.status(409).json({ error: 'Ya evaluaste a este profesor. Puedes editar tu evaluación existente.', existing_id: existing.id });
-
-            const payload = buildReviewPayload(req.body, user.id);
-            const { data, error } = await supabaseAdmin.from('professor_reviews').insert(payload).select().single();
-            if (error) return res.status(400).json({ error: error.message });
-            return res.status(201).json({ review: data });
-        } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : 'Error interno';
-            return res.status(400).json({ error: msg });
-        }
+    const ratings = RATINGS.map(key => req.body[key]);
+    if (ratings.some(r => !Number.isInteger(r) || r < 1 || r > 5)) return res.status(400).json({ error: 'Califica los cuatro puntos, de 1 a 5' });
+    const comment = text(req.body.comment);
+    if (comment.length > 1000) return res.status(400).json({ error: 'El comentario acepta hasta 1000 caracteres' });
+    if (comment) {
+        const moderation = validateContent(comment);
+        if (!moderation.valid) return res.status(400).json({ error: moderation.reason });
     }
+    const only = (values: unknown, allowed: string[]) => Array.isArray(values) ? allowed.filter(v => values.includes(v)) : [];
 
-    if (req.method === 'PUT') {
-        try {
-            const { data: existing } = await supabaseAdmin.from('professor_reviews').select('id').eq('professor_id', req.body.professor_id).eq('user_id', user.id).single();
-            if (!existing) return res.status(404).json({ error: 'No tienes una evaluación existente para editar' });
-
-            const payload = buildReviewPayload(req.body, user.id);
-            const { data, error } = await supabaseAdmin.from('professor_reviews').update(payload).eq('id', existing.id).select().single();
-            if (error) return res.status(400).json({ error: error.message });
-            return res.status(200).json({ review: data });
-        } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : 'Error interno';
-            return res.status(400).json({ error: msg });
-        }
-    }
-
-    return res.status(405).json({ error: 'Method not allowed' });
+    const { data, error } = await supabaseAdmin.from('professor_reviews').upsert({
+        professor_id: professorId, user_id: user.id,
+        ...Object.fromEntries(RATINGS.map((key, i) => [key, ratings[i]])),
+        overall_rating: Number((ratings.reduce((a, b) => a + b, 0) / ratings.length).toFixed(2)),
+        qualities: only(req.body.qualities, QUALITIES), weaknesses: only(req.body.weaknesses, WEAKNESSES),
+        comment, subject_name: text(req.body.subject_name).slice(0, 120),
+    }, { onConflict: 'professor_id,user_id' }).select(REVIEW).single();
+    if (error?.code === '23503') return res.status(404).json({ error: 'Profesor no encontrado' });
+    if (error) throw error;
+    return res.status(req.method === 'POST' ? 201 : 200).json({ review: data });
 }

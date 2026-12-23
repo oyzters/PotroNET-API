@@ -5,13 +5,22 @@
   "scripts": {
     "dev": "tsc && node dev-server.js",
     "build": "tsc",
-    "lint": "echo 'no lint configured'"
+    "db:local": "bash scripts/local-db.sh",
+    "lint": "echo 'no lint configured'",
+    "audit": "npm audit --audit-level=moderate",
+    "check": "node scripts/check-rls.mjs && node scripts/check-api.mjs"
   },
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1030.0",
+    "@aws-sdk/s3-request-presigner": "^3.1030.0",
     "@supabase/supabase-js": "^2.49.1",
-    "resend": "^6.9.3"
+    "@vercel/functions": "^4.0.8",
+    "nanoid": "^3.3.11",
+    "resend": "^6.9.3",
+    "web-push": "^3.6.7"
   },
   "devDependencies": {
+    "@types/web-push": "^3.6.4",
     "@vercel/node": "^5.1.8",
     "dotenv": "^17.3.1",
     "express": "^5.2.1",
