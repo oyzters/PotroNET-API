@@ -165,7 +165,10 @@ expect('la cuenta suspendida pierde el acceso', await carla('GET', '/publication
 expect('su perfil deja de verse', await bruno('GET', `/profiles/${carla.id}`), 404);
 check('sus comentarios dejan de verse', (await bruno('GET', `/publications/${post.id}/comments`)).comments?.length === 0);
 expect('reactivar', await ana('PATCH', '/admin/users', { user_id: carla.id, is_banned: false }), 200);
+expect('volver a reportar', await carla('POST', '/reports', { report_type: 'publication', target_id: post.id, reason: 'Spam' }), 201);
+check('la red dice a quién sigo', (await bruno('GET', `/follows?type=following&user_id=${ana.id}`)).users?.every(u => typeof u.following === 'boolean'));
 expect('admin quita la publicación', await diego('DELETE', '/admin/publications', { publication_id: post.id }), 200);
+check('sus reportes quedan atendidos', count(`reports where target_id = '${post.id}' and status = 'pending'`) === 0);
 check('también queda en la bitácora', logged('delete_publication') === 1);
 const guessed = await ana('GET', `/admin/users?search=${encodeURIComponent('x,role.eq.sudo')}`);
 check('buscar cuentas no agrega filtros', guessed.status === 200 && guessed.users.length === 0, guessed);

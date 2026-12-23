@@ -14,7 +14,7 @@ const QUALITIES = ['explica claramente', 'domina la materia', 'accesible para du
 const WEAKNESSES = ['evalúa muy difícil', 'poca disponibilidad', 'mala organización', 'clases aburridas', 'impuntual', 'injusto al calificar', 'no responde dudas', 'material insuficiente'];
 const MAX_NICKNAME = 40;
 
-// GET /professors?career_id=&search=&sort=
+// GET /professors?career_id=&search=&sort=&rated=
 export async function professorsList(req: VercelRequest, res: VercelResponse) {
     if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
     const page = paging(req);
@@ -30,6 +30,7 @@ export async function professorsList(req: VercelRequest, res: VercelResponse) {
         const pattern = quoted(accentPattern(search));
         query = query.or(`full_name.imatch.${pattern},nickname.imatch.${pattern}`);
     }
+    if (req.query.rated) query = query.gt('total_reviews', 0);
     // A igual calificación va primero quien tiene más reseñas
     if (sort === 'rating') query = query.order('avg_rating', { ascending: false }).order('total_reviews', { ascending: false });
     else if (sort === 'reviews') query = query.order('total_reviews', { ascending: false });

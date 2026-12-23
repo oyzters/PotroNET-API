@@ -1,7 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser, requireAdmin } from '../lib/auth';
 import { logAction } from '../lib/audit';
-import { paging, serverError, text } from '../lib/http';
+import { pageInfo, paging, serverError, text } from '../lib/http';
 import { deleteFiles } from '../lib/r2';
 import { withTargets } from '../lib/reports';
 import { supabaseAdmin } from '../lib/supabase';
@@ -9,7 +9,7 @@ import { sendEmail } from '../lib/email';
 import { warningTemplate, contentRemovedTemplate } from '../lib/email-templates';
 import { background } from '../lib/background';
 import { notify } from '../lib/notify';
-import { isValidUUID } from '../lib/validate';
+import { isValidUUID, today } from '../lib/validate';
 
 const VALID_CATEGORIES = ['spam', 'acoso', 'contenido_sexual', 'violencia', 'informacion_falsa', 'odio', 'otro'];
 
@@ -25,6 +25,14 @@ const CATEGORY_LABELS: Record<string, string> = {
 
 const MEDIA_KEY = /^posts\/\d{4}\/\d{2}\/[A-Za-z0-9._-]+$/;
 
+/** Lo reportado ya no existe: sus reportes pendientes quedan atendidos. */
+async function closeReports(moderatorId: string, targetId: string) {
+    const { error } = await supabaseAdmin.from('reports')
+        .update({ status: 'resolved', reviewed_by: moderatorId, resolved_at: new Date().toISOString(), resolution_note: 'Contenido retirado' })
+        .eq('target_id', targetId).eq('status', 'pending');
+    if (error) throw error;
+}
+
 /** Quita una publicación con sus archivos, lo deja en la bitácora y le explica el motivo a quien la escribió. */
 export async function removePublication(moderatorId: string, id: string, category: string, reason: string): Promise<boolean> {
     const { data: publication } = await supabaseAdmin.from('publications')
@@ -36,6 +44,7 @@ export async function removePublication(moderatorId: string, id: string, categor
     const author = publication.author as unknown as { id: string; email: string };
     const media: { key?: string }[] = Array.isArray(publication.media) ? publication.media : [];
     await Promise.all([
+        closeReports(moderatorId, id),
         deleteFiles(media.flatMap(m => m.key && MEDIA_KEY.test(m.key) ? [m.key] : [])),
         logAction({
             moderatorId, action: 'delete_publication', targetUserId: author.id, targetContentId: id, category, reason,
@@ -92,6 +101,7 @@ export async function moderationRemoveComment(req: VercelRequest, res: VercelRes
         const { error } = await supabaseAdmin.from('publication_comments').delete().eq('id', id);
         if (error) throw error;
 
+        await closeReports(user.id, id);
         await logAction({
             moderatorId: user.id,
             action: 'delete_comment',
@@ -183,16 +193,13 @@ export async function moderationStats(req: VercelRequest, res: VercelResponse) {
     if (!requireAdmin(user)) return res.status(403).json({ error: 'Se requieren permisos de moderador' });
 
     try {
-        const today = new Date();
-        today.setHours(0, 0, 0, 0);
-
         const [pendingReports, actionsToday, activeWarnings, recentActions] = await Promise.all([
             supabaseAdmin.from('reports').select('*', { count: 'exact', head: true }).eq('status', 'pending'),
             supabaseAdmin.from('moderation_actions').select('*', { count: 'exact', head: true })
-                .gte('created_at', today.toISOString()),
+                .gte('created_at', `${today()}T00:00:00-07:00`),
             supabaseAdmin.from('user_warnings').select('*', { count: 'exact', head: true }),
             supabaseAdmin.from('moderation_actions')
-                .select('*, moderator:profiles!moderation_actions_moderator_id_fkey(id, full_name, avatar_url)')
+                .select('*, moderator:profiles!moderation_actions_moderator_id_fkey(id, full_name, avatar_url), target_user:profiles!moderation_actions_target_user_id_fkey(id, full_name)')
                 .order('created_at', { ascending: false })
                 .limit(10),
         ]);
@@ -218,17 +225,17 @@ export async function moderationReports(req: VercelRequest, res: VercelResponse)
 
     try {
         const status = (req.query.status as string) || 'pending';
-        const limit = Math.min(parseInt(req.query.limit as string) || 20, 50);
+        const page = paging(req);
 
         const { data, error, count } = await supabaseAdmin
             .from('reports')
             .select('*, reporter:profiles!reports_reporter_id_fkey(id, full_name, email)', { count: 'exact' })
             .eq('status', status)
             .order('created_at', { ascending: false })
-            .limit(limit);
+            .range(page.from, page.to);
 
         if (error) throw error;
-        return res.status(200).json({ reports: await withTargets(data), total: count || 0 });
+        return res.status(200).json({ reports: await withTargets(data), pagination: pageInfo(page, count) });
     } catch (err) { return serverError(res, err); }
 }
 

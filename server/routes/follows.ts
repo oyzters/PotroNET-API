@@ -56,14 +56,18 @@ async function followsGet(req: VercelRequest, res: VercelResponse, userId: strin
         if (!isValidUUID(targetUserId)) return res.status(400).json({ error: 'Persona inválida' });
         const { page, limit, from: offset } = paging(req);
 
-        // Helper: fetch profile details for a list of user IDs
+        // Conserva el orden de la lista y dice a quién sigue ya quien pregunta
         async function getProfiles(ids: string[]) {
             if (ids.length === 0) return [];
-            const { data } = await supabaseAdmin
-                .from('profiles')
-                .select('id, full_name, avatar_url, bio, career:careers(id, name)')
-                .in('id', ids);
-            return data || [];
+            const [profiles, mine] = await Promise.all([
+                supabaseAdmin.from('profiles').select('id, full_name, avatar_url, bio, career:careers(id, name)').in('id', ids).eq('is_banned', false),
+                supabaseAdmin.from('follows').select('following_id').eq('follower_id', userId).in('following_id', ids),
+            ]);
+            if (profiles.error) throw profiles.error;
+            if (mine.error) throw mine.error;
+            const byId = new Map(profiles.data.map(p => [p.id, p]));
+            const following = new Set(mine.data.map(f => f.following_id));
+            return ids.flatMap(id => byId.has(id) ? [{ ...byId.get(id)!, following: following.has(id) }] : []);
         }
 
         if (type === 'followers') {

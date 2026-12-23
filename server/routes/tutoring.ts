@@ -48,7 +48,7 @@ async function tutoringPost(req: VercelRequest, res: VercelResponse) {
     const students = Number(req.body?.max_students ?? 5);
     if (!subject || subject.length > 120) return res.status(400).json({ error: 'Escribe la materia, hasta 120 caracteres' });
     if (description.length > 500) return res.status(400).json({ error: 'La descripción acepta hasta 500 caracteres' });
-    if (schedule.length > 120) return res.status(400).json({ error: 'El horario acepta hasta 120 caracteres' });
+    if (schedule.length > 200) return res.status(400).json({ error: 'El horario acepta hasta 200 caracteres' });
     if (!Number.isInteger(students) || students < 1 || students > 30) return res.status(400).json({ error: 'El cupo va de 1 a 30 personas' });
     const moderation = validateContent(`${subject} ${description}`.trim());
     if (!moderation.valid) return res.status(400).json({ error: moderation.reason });
