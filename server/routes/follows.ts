@@ -1,7 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser } from '../lib/auth';
 import { createSupabaseClient, supabaseAdmin, getSupabaseAdmin } from '../lib/supabase';
-import { sendPush } from '../lib/push';
+import { getName, notify } from '../lib/notify';
 import { getFriendIds } from '../lib/friends';
 
 // GET|POST /follows
@@ -145,23 +145,10 @@ async function followsPost(req: VercelRequest, res: VercelResponse, userId: stri
         const isFriends = !!reverse;
 
         // Send notification
-        const { data: sender } = await supabaseAdmin.from('profiles').select('full_name').eq('id', userId).single();
-        const followTitle = `${sender?.full_name || 'Alguien'} te empezó a seguir`;
-        const followBody = isFriends ? 'Ahora son amigos' : 'Visita su perfil';
-        await supabaseAdmin.from('notifications').insert({
-            user_id: following_id,
-            type: 'follow',
-            title: followTitle,
-            body: followBody,
-            content: followTitle,
-            reference_id: data.id,
-            is_read: false,
+        notify({
+            userId: following_id, actorId: userId, type: 'follow', referenceId: userId,
+            title: `${await getName(userId)} te empezó a seguir`, body: isFriends ? 'Ahora son amigos' : '', url: `/profile/${userId}`,
         });
-        sendPush(following_id, 'follow', {
-            title: followTitle,
-            body: followBody,
-            url: `/profile/${userId}`,
-        }).catch(() => {});
 
         // Update is_message_request for existing messages if they just became friends
         if (isFriends) {

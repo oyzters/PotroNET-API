@@ -3,7 +3,8 @@ import { getAuthUser, requireAdmin } from '../lib/auth';
 import { supabaseAdmin } from '../lib/supabase';
 import { sendEmail } from '../lib/email';
 import { warningTemplate, contentRemovedTemplate } from '../lib/email-templates';
-import { sendPush, type PushType } from '../lib/push';
+import { background } from '../lib/background';
+import { notify } from '../lib/notify';
 import { isValidUUID } from '../lib/validate';
 
 const VALID_CATEGORIES = ['spam', 'acoso', 'contenido_sexual', 'violencia', 'informacion_falsa', 'odio', 'otro'];
@@ -40,32 +41,6 @@ async function logAction(opts: {
         });
     } catch (e) {
         console.error('[moderation] Failed to log action:', e);
-    }
-}
-
-/** Send in-app notification to a user */
-async function notifyUser(opts: {
-    userId: string;
-    type: string;
-    title: string;
-    body?: string;
-}) {
-    try {
-        await supabaseAdmin.from('notifications').insert({
-            user_id: opts.userId,
-            type: opts.type,
-            title: opts.title,
-            body: opts.body || '',
-            content: opts.title,
-            is_read: false,
-        });
-        sendPush(opts.userId, opts.type as PushType, {
-            title: opts.title,
-            body: opts.body || '',
-            url: '/notifications',
-        }).catch(() => {});
-    } catch (e) {
-        console.error('[moderation] Failed to send notification:', e);
     }
 }
 
@@ -112,19 +87,20 @@ export async function moderationRemovePublication(req: VercelRequest, res: Verce
 
         // In-app notification to author
         const categoryLabel = CATEGORY_LABELS[category];
-        await notifyUser({
+        notify({
             userId: author.id,
             type: 'moderation',
-            title: `Tu publicación fue eliminada: ${categoryLabel}`,
+            title: `Quitamos una de tus publicaciones: ${categoryLabel}`,
             body: reason || 'Un moderador eliminó tu publicación por violar las normas de la comunidad.',
+            url: '/guidelines',
         });
 
         // Email notification (background)
-        sendEmail(
+        background(sendEmail(
             author.email,
             'Quitamos una de tus publicaciones en PotroNET',
             contentRemovedTemplate(reason || '', category)
-        ).catch(() => {});
+        ));
 
         return res.status(200).json({ message: 'Publicación eliminada y usuario notificado' });
     } catch {
@@ -215,19 +191,20 @@ export async function moderationWarnUser(req: VercelRequest, res: VercelResponse
 
         // In-app notification
         const categoryLabel = CATEGORY_LABELS[category];
-        await notifyUser({
+        notify({
             userId: id,
             type: 'warning',
             title: `Recibiste una advertencia: ${categoryLabel}`,
             body: message.trim(),
+            url: '/notifications',
         });
 
         // Email
-        sendEmail(
+        background(sendEmail(
             targetUser.email,
             'Recibiste una advertencia en PotroNET',
             warningTemplate(category, message.trim())
-        ).catch(() => {});
+        ));
 
         return res.status(201).json({ warning });
     } catch {

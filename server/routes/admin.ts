@@ -1,7 +1,8 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser, requireAdmin, requireSudo } from '../lib/auth';
 import { supabaseAdmin } from '../lib/supabase';
-import { sendEmail } from '../lib/email';
+import { background } from '../lib/background';
+import { sendOptionalEmail } from '../lib/notify';
 import { notificationTemplate } from '../lib/email-templates';
 import { sendPushToMany } from '../lib/push';
 
@@ -337,14 +338,7 @@ export async function adminProfessorRequests(req: VercelRequest, res: VercelResp
 async function sendNotificationEmails(userIds: string[], message: string) {
     const CHUNK = 50;
     for (let i = 0; i < userIds.length; i += CHUNK) {
-        const chunk = userIds.slice(i, i + CHUNK);
-        const { data: profiles } = await supabaseAdmin
-            .from('profiles').select('email').in('id', chunk).eq('is_banned', false);
-        await Promise.all(
-            (profiles || []).map(p =>
-                sendEmail(p.email, 'Notificación de PotroNET', notificationTemplate(message, ''))
-            )
-        );
+        await Promise.all(userIds.slice(i, i + CHUNK).map(id => sendOptionalEmail(id, 'Aviso de PotroNET', notificationTemplate(message, ''))));
     }
 }
 
@@ -540,14 +534,14 @@ export async function adminNotifications(req: VercelRequest, res: VercelResponse
             }
 
             // Enviar emails en background
-            sendNotificationEmails(userIds, message.trim()).catch(() => {});
+            background(sendNotificationEmails(userIds, message.trim()));
 
             // Enviar push en background
-            sendPushToMany(userIds, 'system', {
+            background(sendPushToMany(userIds, 'system', {
                 title: 'PotroNET',
                 body: message.trim(),
                 url: '/notifications',
-            }).catch(() => {});
+            }));
 
             return res.status(201).json({ sent: userIds.length });
         } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }

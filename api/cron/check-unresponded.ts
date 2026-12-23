@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { supabaseAdmin } from '../../server/lib/supabase';
-import { sendEmail } from '../../server/lib/email';
+import { sendOptionalEmail } from '../../server/lib/notify';
+import { previewMessage } from '../../server/lib/messages';
 import { purgeExpiredStories } from '../../server/routes/stories';
 import { unrespondedMessageTemplate } from '../../server/lib/email-templates';
 
@@ -27,8 +28,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             .from('messages')
             .select(`
                 id, content, created_at, sender_id, receiver_id,
-                sender:profiles!messages_sender_id_fkey(full_name),
-                receiver:profiles!messages_receiver_id_fkey(full_name, email)
+                sender:profiles!messages_sender_id_fkey(full_name)
             `)
             .gte('created_at', twoDaysAgo.toISOString())
             .lte('created_at', oneDayAgo.toISOString())
@@ -48,9 +48,6 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
         for (const msg of unique) {
             const sender = msg.sender as unknown as { full_name: string } | null;
-            const receiver = msg.receiver as unknown as { full_name: string; email: string } | null;
-
-            if (!receiver?.email) continue;
 
             // Verificar si el receiver respondió después de este mensaje
             const { count } = await supabaseAdmin
@@ -62,15 +59,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
             if (count === 0) {
                 const senderName = sender?.full_name || 'Alguien';
-                const preview = msg.content.length > 120 ? msg.content.slice(0, 120) + '...' : msg.content;
+                const preview = previewMessage(msg.content);
                 const hoursAgo = Math.round((now.getTime() - new Date(msg.created_at).getTime()) / (60 * 60 * 1000));
 
-                await sendEmail(
-                    receiver.email,
+                const sent = await sendOptionalEmail(
+                    msg.receiver_id,
                     `Tienes un mensaje sin responder de ${senderName}`,
                     unrespondedMessageTemplate(senderName, preview, hoursAgo)
                 );
-                reminded++;
+                if (sent) reminded++;
             }
         }
 

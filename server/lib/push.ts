@@ -7,6 +7,7 @@ export type PushType =
     | 'message'
     | 'like'
     | 'comment'
+    | 'mention'
     | 'tutoring'
     | 'system'
     | 'moderation'
@@ -18,6 +19,7 @@ const TYPE_TO_PREF: Record<PushType, string> = {
     message: 'push_messages',
     like: 'push_likes',
     comment: 'push_comments',
+    mention: 'push_comments',
     tutoring: 'push_tutoring',
     system: 'push_system',
     moderation: 'push_moderation',

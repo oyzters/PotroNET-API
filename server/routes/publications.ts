@@ -2,6 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser } from '../lib/auth';
 import { createSupabaseClient, supabaseAdmin } from '../lib/supabase';
 import { validateContent } from '../lib/moderation';
+import { notify, syncLikeNotice } from '../lib/notify';
 import { buildPublicUrl, deleteFiles } from '../lib/r2';
 import { isValidUUID } from '../lib/validate';
 
@@ -122,7 +123,11 @@ export async function publicationById(req: VercelRequest, res: VercelResponse, i
                 .select(`*, author:profiles!publications_user_id_fkey(id, full_name, avatar_url, role)`)
                 .eq('id', id).single();
             if (error || !data) return res.status(404).json({ error: 'Publicación no encontrada' });
-            return res.status(200).json({ publication: data });
+            const user = await getAuthUser(req);
+            const { data: like } = user
+                ? await supabaseAdmin.from('publication_likes').select('user_id').eq('user_id', user.id).eq('publication_id', id).maybeSingle()
+                : { data: null };
+            return res.status(200).json({ publication: { ...data, user_liked: !!like } });
         } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
     }
 
@@ -204,10 +209,12 @@ export async function publicationLike(req: VercelRequest, res: VercelResponse, i
         if (existing) {
             const { error } = await supabase.from('publication_likes').delete().eq('user_id', user.id).eq('publication_id', id);
             if (error) throw error;
+            syncLikeNotice(id, null);
             return res.status(200).json({ liked: false });
         } else {
             const { error } = await supabase.from('publication_likes').insert({ user_id: user.id, publication_id: id });
             if (error) throw error;
+            syncLikeNotice(id, user.id);
             return res.status(200).json({ liked: true });
         }
     } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
@@ -332,6 +339,14 @@ async function commentsPost(req: VercelRequest, res: VercelResponse, publication
             .single();
 
         if (error) return res.status(400).json({ error: error.message });
+
+        const { data: publication } = await supabaseAdmin.from('publications').select('user_id').eq('id', publicationId).single();
+        if (publication) {
+            notify({
+                userId: publication.user_id, actorId: user.id, type: 'comment', referenceId: publicationId,
+                title: `${data.author.full_name} comentó tu publicación`, body: [...content.trim()].slice(0, 140).join(''), url: `/post/${publicationId}`,
+            });
+        }
         return res.status(201).json({ comment: data });
     } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
 }

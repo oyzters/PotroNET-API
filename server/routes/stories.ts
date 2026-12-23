@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser } from '../lib/auth';
 import { areFriends, getFriendIds } from '../lib/friends';
+import { getName, notify } from '../lib/notify';
 import { validateContent } from '../lib/moderation';
 import { buildPublicUrl, deleteFiles } from '../lib/r2';
 import { supabaseAdmin } from '../lib/supabase';
@@ -149,16 +150,12 @@ export async function storiesCreate(req: VercelRequest, res: VercelResponse) {
 
         const mentioned = [...new Set(overlays.flatMap(o => o.mentions.map(m => m.userId)))];
         if (mentioned.length > 0) {
-            const { data: author } = await supabaseAdmin.from('profiles').select('full_name').eq('id', user.id).single();
-            const title = `${author?.full_name || 'Alguien'} te mencionó en su historia`;
-            const results = await Promise.all([
-                supabaseAdmin.from('story_mentions').insert(mentioned.map(id => ({ story_id: story.id, mentioned_user_id: id }))),
-                supabaseAdmin.from('notifications').insert(mentioned.map(id => ({
-                    user_id: id, type: 'system', title, content: title,
-                    body: 'Tienes 24 horas para verla', reference_id: story.id, is_read: false,
-                }))),
-            ]);
-            results.forEach(r => { if (r.error) console.error('storiesCreate mentions:', r.error); });
+            const { error: mentionsError } = await supabaseAdmin.from('story_mentions').insert(mentioned.map(id => ({ story_id: story.id, mentioned_user_id: id })));
+            if (mentionsError) console.error('storiesCreate mentions:', mentionsError);
+            const title = `${await getName(user.id)} te mencionó en su historia`;
+            for (const userId of mentioned) {
+                notify({ userId, actorId: user.id, type: 'mention', referenceId: story.id, title, body: 'Tienes 24 horas para verla', url: `/feed?story=${user.id}` });
+            }
         }
 
         return res.status(201).json({ story: { ...story, viewed: true, reacted: false } });

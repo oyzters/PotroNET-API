@@ -1,9 +1,9 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser } from '../lib/auth';
 import { createSupabaseClient, supabaseAdmin } from '../lib/supabase';
-import { sendEmail } from '../lib/email';
+import { background } from '../lib/background';
 import { friendRequestTemplate } from '../lib/email-templates';
-import { sendPush } from '../lib/push';
+import { notify, sendOptionalEmail } from '../lib/notify';
 
 // GET|POST /friends
 export async function friendsIndex(req: VercelRequest, res: VercelResponse) {
@@ -79,27 +79,8 @@ async function friendsPost(req: VercelRequest, res: VercelResponse, userId: stri
         const { data: sender } = await supabaseAdmin.from('profiles').select('full_name').eq('id', userId).single();
         const frTitle = `${sender?.full_name || 'Alguien'} te envió una solicitud de amistad`;
         const frBody = 'Revisa tus solicitudes de amistad';
-        await supabaseAdmin.from('notifications').insert({
-            user_id: addressee_id, type: 'friend_request',
-            title: frTitle,
-            body: frBody,
-            content: frTitle,
-            reference_id: data.id, is_read: false,
-        });
-        sendPush(addressee_id, 'friend_request', {
-            title: frTitle,
-            body: frBody,
-            url: '/friends',
-        }).catch(() => {});
-
-        const { data: addressee } = await supabaseAdmin.from('profiles').select('email').eq('id', addressee_id).single();
-        if (addressee?.email && sender?.full_name) {
-            sendEmail(
-                addressee.email,
-                `Nueva solicitud de amistad de ${sender.full_name}`,
-                friendRequestTemplate(sender.full_name)
-            ).catch(() => {});
-        }
+        notify({ userId: addressee_id, actorId: userId, type: 'friend_request', referenceId: data.id, title: frTitle, body: frBody, url: '/friends' });
+        background(sendOptionalEmail(addressee_id, `Nueva solicitud de amistad de ${sender?.full_name || 'alguien'}`, friendRequestTemplate(sender?.full_name || 'Alguien')));
 
         return res.status(201).json({ friendship: data });
     } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }

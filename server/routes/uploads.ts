@@ -58,7 +58,7 @@ export async function uploadsSignedUrl(req: VercelRequest, res: VercelResponse) 
         const now = new Date();
         const yyyy = now.getUTCFullYear();
         const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
-        const ALLOWED_FOLDERS = new Set(['posts', 'stories']);
+        const ALLOWED_FOLDERS = new Set(['posts', 'stories', 'messages']);
         const folder = typeof req.body.folder === 'string' && ALLOWED_FOLDERS.has(req.body.folder)
             ? req.body.folder
             : 'posts';
