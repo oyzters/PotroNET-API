@@ -24,7 +24,11 @@ function getClient(): Resend | null {
 
 export async function sendEmail(to: string, subject: string, html: string): Promise<void> {
     const client = getClient();
-    if (!client) return;
+    if (!client) {
+        // En desarrollo no sale ningún correo: se muestra su enlace para poder seguir el flujo.
+        if (!process.env.VERCEL) console.log(`[Email] ${to} | ${subject} | ${html.match(/href="([^"]*token=[^"]*)"/)?.[1] ?? 'sin enlace'}`);
+        return;
+    }
     try {
         await client.emails.send({ from: FROM, to, subject, html });
     } catch (err) {

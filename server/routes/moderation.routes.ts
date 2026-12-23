@@ -122,7 +122,7 @@ export async function moderationRemovePublication(req: VercelRequest, res: Verce
         // Email notification (background)
         sendEmail(
             author.email,
-            'Tu publicación fue eliminada — PotroNET',
+            'Quitamos una de tus publicaciones en PotroNET',
             contentRemovedTemplate(reason || '', category)
         ).catch(() => {});
 
@@ -218,14 +218,14 @@ export async function moderationWarnUser(req: VercelRequest, res: VercelResponse
         await notifyUser({
             userId: id,
             type: 'warning',
-            title: `⚠️ Has recibido una advertencia: ${categoryLabel}`,
+            title: `Recibiste una advertencia: ${categoryLabel}`,
             body: message.trim(),
         });
 
         // Email
         sendEmail(
             targetUser.email,
-            '⚠️ Has recibido una advertencia — PotroNET',
+            'Recibiste una advertencia en PotroNET',
             warningTemplate(category, message.trim())
         ).catch(() => {});
 

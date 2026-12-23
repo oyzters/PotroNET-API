@@ -108,7 +108,7 @@ async function messagesPost(req: VercelRequest, res: VercelResponse, userId: str
 const NOTIF_MEDIA_RE = /^https?:\/\/.+\.(jpg|jpeg|png|gif|webp|mp4|webm)(\?.*)?$/i;
 const NOTIF_VIDEO_RE = /\.(mp4|webm)(\?.*)?$/i;
 function notifPreview(content: string): string {
-    if (NOTIF_MEDIA_RE.test(content)) return NOTIF_VIDEO_RE.test(content) ? '🎥 Video' : '📷 Foto';
+    if (NOTIF_MEDIA_RE.test(content)) return NOTIF_VIDEO_RE.test(content) ? 'Video' : 'Foto';
     return content.length > 120 ? content.slice(0, 120) + '…' : content;
 }
 

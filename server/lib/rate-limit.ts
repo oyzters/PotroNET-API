@@ -29,7 +29,7 @@ function hit(key: string, max: number, now: number) {
     return { max, remaining: Math.max(0, max - entry.count), resetAt: entry.resetAt, limited: entry.count > max };
 }
 
-function getClientIP(req: VercelRequest): string {
+export function getClientIP(req: VercelRequest): string {
     const forwarded = req.headers['x-forwarded-for'];
     if (typeof forwarded === 'string') return forwarded.split(',')[0].trim();
     return req.socket?.remoteAddress ?? 'unknown';
