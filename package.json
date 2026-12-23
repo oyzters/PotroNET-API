@@ -25,7 +25,7 @@
     "dotenv": "^17.3.1",
     "express": "^5.2.1",
     "ts-node": "^10.9.2",
-    "typescript": "^5.7.3",
+    "typescript": "^7.1.2",
     "vercel": "^50.28.0"
   }
 }
