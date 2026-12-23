@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "tsc && node dev-server.js",
     "build": "tsc",
+    "db:local": "bash scripts/local-db.sh",
     "lint": "echo 'no lint configured'",
     "audit": "npm audit --audit-level=moderate"
   },

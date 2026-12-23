@@ -11,7 +11,7 @@ dist/
 
 # Vercel
 .vercel/
-
+.claude/
 # Logs
 logs/
 *.log
@@ -36,3 +36,7 @@ Thumbs.db
 
 # Test/dev scripts with potential credentials
 scripts/test-r2-upload.mjs
+
+# Supabase local
+supabase/.temp/
+supabase/.branches/
