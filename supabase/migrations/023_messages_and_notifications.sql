@@ -90,3 +90,27 @@ CREATE TRIGGER publications_remove_notices AFTER DELETE ON public.publications
 DROP TRIGGER IF EXISTS comments_remove_notice ON public.publication_comments;
 CREATE TRIGGER comments_remove_notice AFTER DELETE ON public.publication_comments
   FOR EACH ROW EXECUTE FUNCTION public.remove_comment_notice();
+
+-- Bitácora: borrar una cuenta también queda registrado
+ALTER TABLE public.moderation_actions DROP CONSTRAINT IF EXISTS moderation_actions_action_type_check;
+ALTER TABLE public.moderation_actions ADD CONSTRAINT moderation_actions_action_type_check CHECK (action_type IN (
+  'delete_publication', 'delete_comment', 'warn_user', 'ban_user', 'unban_user',
+  'role_change', 'delete_user', 'resolve_report', 'dismiss_report'
+));
+
+-- La API ya escribía esta fecha pero la columna no existía: resolver un reporte fallaba
+ALTER TABLE public.reports ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMPTZ;
+
+-- También se puede reportar un comentario
+ALTER TABLE public.reports DROP CONSTRAINT IF EXISTS reports_report_type_check;
+ALTER TABLE public.reports ADD CONSTRAINT reports_report_type_check
+  CHECK (report_type IN ('publication', 'comment', 'user', 'review'));
+
+-- Ranking: solo estudiantes, sin cuentas del equipo
+CREATE OR REPLACE VIEW public.user_rankings WITH (security_invoker = on) AS
+SELECT p.id, p.full_name, p.avatar_url, p.reputation, p.friends_count, p.followers_count, p.following_count,
+       p.semester, p.career_id, c.name AS career_name,
+       p.reputation * 2 + p.friends_count * 3 + p.followers_count AS popularity_score
+FROM public.profiles p
+LEFT JOIN public.careers c ON c.id = p.career_id
+WHERE NOT p.is_banned AND p.role = 'user';

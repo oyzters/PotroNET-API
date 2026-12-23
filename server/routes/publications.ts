@@ -1,9 +1,10 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser } from '../lib/auth';
-import { createSupabaseClient, supabaseAdmin } from '../lib/supabase';
+import { supabaseAdmin } from '../lib/supabase';
 import { validateContent } from '../lib/moderation';
 import { notify, syncLikeNotice } from '../lib/notify';
-import { buildPublicUrl, deleteFiles } from '../lib/r2';
+import { paging, serverError } from '../lib/http';
+import { buildPublicUrl, deleteFiles, isRealMedia } from '../lib/r2';
 import { isValidUUID } from '../lib/validate';
 
 const MEDIA_KEY = /^posts\/\d{4}\/\d{2}\/[A-Za-z0-9._-]+$/;
@@ -23,16 +24,14 @@ export async function publicationsIndex(req: VercelRequest, res: VercelResponse)
 async function publicationsGet(req: VercelRequest, res: VercelResponse) {
     try {
         const user = await getAuthUser(req);
-        const supabase = createSupabaseClient(req.headers.authorization);
-        const page = Math.max(parseInt(req.query.page as string) || 1, 1);
-        const limit = Math.min(Math.max(parseInt(req.query.limit as string) || 20, 1), 50);
+        const { page, limit, from: offset } = paging(req);
         const tag = req.query.tag as string;
         const userId = req.query.user_id as string;
-        const offset = (page - 1) * limit;
 
-        let query = supabase
+        let query = supabaseAdmin
             .from('publications')
-            .select(`*, author:profiles!publications_user_id_fkey(id, full_name, avatar_url, role)`, { count: 'exact' })
+            .select(`*, author:profiles!publications_user_id_fkey!inner(id, full_name, avatar_url, role)`, { count: 'exact' })
+            .eq('author.is_banned', false)
             .order('created_at', { ascending: false }).range(offset, offset + limit - 1);
 
         if (tag) query = query.contains('tags', [tag]);
@@ -42,13 +41,13 @@ async function publicationsGet(req: VercelRequest, res: VercelResponse) {
         }
 
         const { data, error, count } = await query;
-        if (error) return res.status(400).json({ error: error.message });
+        if (error) throw error;
 
         // Enrich with user_liked for the current user
         let publications = data || [];
         if (user && publications.length > 0) {
             const pubIds = publications.map((p: any) => p.id);
-            const { data: likes } = await supabase
+            const { data: likes } = await supabaseAdmin
                 .from('publication_likes')
                 .select('publication_id')
                 .eq('user_id', user.id)
@@ -61,7 +60,7 @@ async function publicationsGet(req: VercelRequest, res: VercelResponse) {
             publications,
             pagination: { page, limit, total: count, totalPages: Math.ceil((count || 0) / limit) },
         });
-    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    } catch (err) { return serverError(res, err); }
 }
 
 async function publicationsPost(req: VercelRequest, res: VercelResponse) {
@@ -79,7 +78,6 @@ async function publicationsPost(req: VercelRequest, res: VercelResponse) {
     }
     const cleanMedia = incoming.map(m => ({ type: m.type as string, key: m.key as string, url: buildPublicUrl(m.key) }));
 
-    // Content is required only when there is no media attached
     if (!trimmedContent && cleanMedia.length === 0) {
         return res.status(400).json({ error: 'El contenido es requerido' });
     }
@@ -92,7 +90,8 @@ async function publicationsPost(req: VercelRequest, res: VercelResponse) {
     }
 
     try {
-        const supabase = createSupabaseClient(req.headers.authorization);
+        const checked = await Promise.all(cleanMedia.map(m => isRealMedia(m.key, m.type)));
+        if (checked.includes(false)) return res.status(400).json({ error: 'No pudimos leer uno de los archivos. Vuelve a subirlo.' });
         const insertData: Record<string, unknown> = {
             user_id: user.id,
             content: trimmedContent,
@@ -101,14 +100,14 @@ async function publicationsPost(req: VercelRequest, res: VercelResponse) {
         };
         // Legacy compat
         if (cleanMedia.length > 0 && cleanMedia[0].type === 'image') insertData.image_url = cleanMedia[0].url;
-        const { data, error } = await supabase
+        const { data, error } = await supabaseAdmin
             .from('publications')
             .insert(insertData)
             .select(`*, author:profiles!publications_user_id_fkey(id, full_name, avatar_url, role)`)
             .single();
-        if (error) return res.status(400).json({ error: error.message });
+        if (error) throw error;
         return res.status(201).json({ publication: data });
-    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    } catch (err) { return serverError(res, err); }
 }
 
 // GET|PATCH|DELETE /publications/:id
@@ -117,8 +116,7 @@ export async function publicationById(req: VercelRequest, res: VercelResponse, i
 
     if (req.method === 'GET') {
         try {
-            const supabase = createSupabaseClient(req.headers.authorization);
-            const { data, error } = await supabase
+            const { data, error } = await supabaseAdmin
                 .from('publications')
                 .select(`*, author:profiles!publications_user_id_fkey(id, full_name, avatar_url, role)`)
                 .eq('id', id).single();
@@ -128,7 +126,7 @@ export async function publicationById(req: VercelRequest, res: VercelResponse, i
                 ? await supabaseAdmin.from('publication_likes').select('user_id').eq('user_id', user.id).eq('publication_id', id).maybeSingle()
                 : { data: null };
             return res.status(200).json({ publication: { ...data, user_liked: !!like } });
-        } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+        } catch (err) { return serverError(res, err); }
     }
 
     if (req.method === 'PATCH') {
@@ -146,8 +144,7 @@ export async function publicationById(req: VercelRequest, res: VercelResponse, i
         if (!moderation.valid) return res.status(400).json({ error: moderation.reason });
 
         try {
-            const supabase = createSupabaseClient(req.headers.authorization);
-            const { data: pub } = await supabase
+            const { data: pub } = await supabaseAdmin
                 .from('publications').select('user_id, created_at').eq('id', id).single();
             if (!pub) return res.status(404).json({ error: 'Publicación no encontrada' });
             if (pub.user_id !== user.id) return res.status(403).json({ error: 'No tienes permisos para editar esta publicación' });
@@ -157,16 +154,16 @@ export async function publicationById(req: VercelRequest, res: VercelResponse, i
                 return res.status(403).json({ error: 'Solo puedes editar una publicación durante la primera hora' });
             }
 
-            const { data, error } = await supabase
+            const { data, error } = await supabaseAdmin
                 .from('publications')
                 .update({ content: trimmedContent, tags: hashtagsIn(trimmedContent), is_edited: true, updated_at: new Date().toISOString() })
                 .eq('id', id)
                 .select(`*, author:profiles!publications_user_id_fkey(id, full_name, avatar_url, role)`)
                 .single();
 
-            if (error) return res.status(400).json({ error: error.message });
+            if (error) throw error;
             return res.status(200).json({ publication: data });
-        } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+        } catch (err) { return serverError(res, err); }
     }
 
     if (req.method === 'DELETE') {
@@ -184,7 +181,7 @@ export async function publicationById(req: VercelRequest, res: VercelResponse, i
             const media: { key?: string }[] = Array.isArray(pub.media) ? pub.media : [];
             await deleteFiles(media.flatMap(m => m.key && MEDIA_KEY.test(m.key) ? [m.key] : []));
             return res.status(200).json({ message: 'Publicación eliminada' });
-        } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+        } catch (err) { return serverError(res, err); }
     }
 
     return res.status(405).json({ error: 'Method not allowed' });
@@ -201,23 +198,23 @@ export async function publicationLike(req: VercelRequest, res: VercelResponse, i
     if (!user) return res.status(401).json({ error: 'No autenticado' });
 
     try {
-        const supabase = createSupabaseClient(req.headers.authorization);
-
-        const { data: existing } = await supabase
+        const { data: existing } = await supabaseAdmin
             .from('publication_likes').select('user_id').eq('user_id', user.id).eq('publication_id', id).maybeSingle();
 
         if (existing) {
-            const { error } = await supabase.from('publication_likes').delete().eq('user_id', user.id).eq('publication_id', id);
+            const { error } = await supabaseAdmin.from('publication_likes').delete().eq('user_id', user.id).eq('publication_id', id);
             if (error) throw error;
             syncLikeNotice(id, null);
             return res.status(200).json({ liked: false });
         } else {
-            const { error } = await supabase.from('publication_likes').insert({ user_id: user.id, publication_id: id });
-            if (error) throw error;
+            const { error } = await supabaseAdmin.from('publication_likes').insert({ user_id: user.id, publication_id: id });
+            if (error?.code === '23503') return res.status(404).json({ error: 'Esta publicación ya no existe' });
+            // 23505: dos toques seguidos, ya quedó registrado
+            if (error && error.code !== '23505') throw error;
             syncLikeNotice(id, user.id);
             return res.status(200).json({ liked: true });
         }
-    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    } catch (err) { return serverError(res, err); }
 }
 
 async function publicationLikersGet(req: VercelRequest, res: VercelResponse, id: string) {
@@ -225,35 +222,31 @@ async function publicationLikersGet(req: VercelRequest, res: VercelResponse, id:
     if (!user) return res.status(401).json({ error: 'No autenticado' });
 
     try {
-        const supabase = createSupabaseClient(req.headers.authorization);
-
-        const { data: pub } = await supabase.from('publications').select('user_id').eq('id', id).single();
+        const { data: pub } = await supabaseAdmin.from('publications').select('user_id').eq('id', id).single();
         if (!pub) return res.status(404).json({ error: 'Publicación no encontrada' });
         if (pub.user_id !== user.id) return res.status(403).json({ error: 'Solo el autor puede ver los likes' });
 
-        const { data: settings } = await supabase
+        const { data: settings } = await supabaseAdmin
             .from('user_settings').select('show_likes_to_owner').eq('user_id', user.id).maybeSingle();
         if (settings && settings.show_likes_to_owner === false) {
             return res.status(403).json({ error: 'Función desactivada en configuración' });
         }
 
-        const page = parseInt(req.query.page as string) || 1;
-        const limit = Math.min(parseInt(req.query.limit as string) || 30, 50);
-        const offset = (page - 1) * limit;
+        const { page, limit, from: offset } = paging(req, 30);
 
-        const { data: likes, count, error } = await supabase
+        const { data: likes, count, error } = await supabaseAdmin
             .from('publication_likes')
             .select('user_id, created_at', { count: 'exact' })
             .eq('publication_id', id)
             .order('created_at', { ascending: false })
             .range(offset, offset + limit - 1);
 
-        if (error) return res.status(400).json({ error: error.message });
+        if (error) throw error;
 
         const userIds = (likes || []).map((l: any) => l.user_id);
         let likers: any[] = [];
         if (userIds.length > 0) {
-            const { data: profiles } = await supabase
+            const { data: profiles } = await supabaseAdmin
                 .from('profiles')
                 .select('id, full_name, avatar_url')
                 .in('id', userIds);
@@ -265,7 +258,7 @@ async function publicationLikersGet(req: VercelRequest, res: VercelResponse, id:
             likers,
             pagination: { page, limit, total: count || 0, totalPages: Math.ceil((count || 0) / limit) },
         });
-    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    } catch (err) { return serverError(res, err); }
 }
 
 // GET /publications/:id/comments, POST /publications/:id/comments
@@ -300,24 +293,22 @@ export async function publicationCommentById(req: VercelRequest, res: VercelResp
 
 async function commentsGet(req: VercelRequest, res: VercelResponse, publicationId: string) {
     try {
-        const supabase = createSupabaseClient(req.headers.authorization);
-        const page = parseInt(req.query.page as string) || 1;
-        const limit = Math.min(parseInt(req.query.limit as string) || 20, 50);
-        const offset = (page - 1) * limit;
+        const { page, limit, from: offset } = paging(req);
 
-        const { data, error, count } = await supabase
+        const { data, error, count } = await supabaseAdmin
             .from('publication_comments')
-            .select('*, author:profiles!publication_comments_user_id_fkey(id, full_name, avatar_url)', { count: 'exact' })
+            .select('*, author:profiles!publication_comments_user_id_fkey!inner(id, full_name, avatar_url)', { count: 'exact' })
+            .eq('author.is_banned', false)
             .eq('publication_id', publicationId)
             .order('created_at', { ascending: true })
             .range(offset, offset + limit - 1);
 
-        if (error) return res.status(400).json({ error: error.message });
+        if (error) throw error;
         return res.status(200).json({
             comments: data || [],
             pagination: { page, totalPages: Math.ceil((count || 0) / limit), total: count || 0 },
         });
-    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    } catch (err) { return serverError(res, err); }
 }
 
 async function commentsPost(req: VercelRequest, res: VercelResponse, publicationId: string) {
@@ -331,14 +322,13 @@ async function commentsPost(req: VercelRequest, res: VercelResponse, publication
     if (!moderation.valid) return res.status(400).json({ error: moderation.reason });
 
     try {
-        const supabase = createSupabaseClient(req.headers.authorization);
-        const { data, error } = await supabase
+        const { data, error } = await supabaseAdmin
             .from('publication_comments')
             .insert({ publication_id: publicationId, user_id: user.id, content: content.trim() })
             .select('*, author:profiles!publication_comments_user_id_fkey(id, full_name, avatar_url)')
             .single();
 
-        if (error) return res.status(400).json({ error: error.message });
+        if (error) throw error;
 
         const { data: publication } = await supabaseAdmin.from('publications').select('user_id').eq('id', publicationId).single();
         if (publication) {
@@ -348,5 +338,5 @@ async function commentsPost(req: VercelRequest, res: VercelResponse, publication
             });
         }
         return res.status(201).json({ comment: data });
-    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    } catch (err) { return serverError(res, err); }
 }

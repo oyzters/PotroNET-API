@@ -6,7 +6,7 @@ import { getFriendIds } from '../lib/friends';
 import { mediaIn, previewMessage } from '../lib/messages';
 import { getName, sendOptionalEmail } from '../lib/notify';
 import { sendPush } from '../lib/push';
-import { buildPublicUrl } from '../lib/r2';
+import { buildPublicUrl, isRealMedia } from '../lib/r2';
 import { supabaseAdmin } from '../lib/supabase';
 import { isValidUUID } from '../lib/validate';
 
@@ -89,8 +89,10 @@ async function sendMessage(req: VercelRequest, res: VercelResponse, userId: stri
     if (receiver_id === userId) return res.status(400).json({ error: 'No puedes escribirte a ti' });
 
     let text: string;
+    let media: string | null = null;
     if (media_key !== undefined) {
         if (typeof media_key !== 'string' || !MEDIA_KEY.test(media_key)) return res.status(400).json({ error: 'Archivo inválido' });
+        media = media_key;
         text = buildPublicUrl(media_key);
     } else {
         text = typeof content === 'string' ? content.trim() : '';
@@ -109,6 +111,8 @@ async function sendMessage(req: VercelRequest, res: VercelResponse, userId: stri
             : { data: null };
         if (!original) return res.status(400).json({ error: 'El mensaje al que respondes ya no existe' });
     }
+
+    if (media && !await isRealMedia(media)) return res.status(400).json({ error: 'No pudimos leer el archivo. Vuelve a subirlo.' });
 
     const { data, error } = await supabaseAdmin.from('messages')
         .insert({ sender_id: userId, receiver_id, content: text, reply_to: reply_to ?? null })

@@ -1,6 +1,7 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { createClient } from '@supabase/supabase-js';
 import { getSession } from '../lib/auth';
+import { serverError } from '../lib/http';
 import { getClientIP } from '../lib/rate-limit';
 import { supabaseAdmin } from '../lib/supabase';
 import { sendEmail } from '../lib/email';
@@ -127,7 +128,7 @@ export async function login(req: VercelRequest, res: VercelResponse) {
                 expires_at: data.session.expires_at,
             },
         });
-    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    } catch (err) { return serverError(res, err); }
 }
 
 // POST /auth/register
@@ -185,7 +186,7 @@ export async function register(req: VercelRequest, res: VercelResponse) {
             message: 'Cuenta creada. Revisa tu correo institucional para verificar tu cuenta antes de iniciar sesión.',
             user: { id: data.user.id, email: data.user.email },
         });
-    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    } catch (err) { return serverError(res, err); }
 }
 
 // POST /auth/forgot-password
@@ -276,5 +277,5 @@ export async function me(req: VercelRequest, res: VercelResponse) {
 
         if (error) return res.status(404).json({ error: 'Perfil no encontrado' });
         return res.status(200).json({ user: profile });
-    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    } catch (err) { return serverError(res, err); }
 }

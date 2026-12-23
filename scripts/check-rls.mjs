@@ -29,53 +29,42 @@ const check = (name, ok, detail = '') => {
     console.log(`${ok ? 'OK   ' : 'FALLA'} ${name}${detail ? ` (${detail})` : ''}`);
 };
 
-// Escalada de privilegios sobre la propia fila
-for (const [column, value] of [['role', 'sudo'], ['reputation', 99999], ['is_banned', !before.is_banned], ['followers_count', 5000]]) {
+// Escribir: nada, ni en la propia fila
+for (const [column, value] of [['role', 'sudo'], ['reputation', 99999], ['is_banned', !before.is_banned], ['bio', 'cambio directo']]) {
     await bruno.from('profiles').update({ [column]: value }).eq('id', me);
     const { data: after } = await admin.from('profiles').select(column).eq('id', me).single();
-    check(`un usuario no puede cambiar su ${column}`, after[column] === before[column]);
+    check(`no se cambia ${column} sin pasar por la API`, after[column] === before[column]);
     await admin.from('profiles').update({ [column]: before[column] }).eq('id', me);
 }
-const { error: bioError } = await bruno.from('profiles').update({ bio: before.bio }).eq('id', me);
-check('un usuario sí puede editar su bio', !bioError, bioError?.message);
+const writes = {
+    publications: { user_id: me, content: 'directo' },
+    messages: { sender_id: me, receiver_id: ana.id, content: 'directo' },
+    publication_comments: { user_id: me, content: 'directo' },
+    follows: { follower_id: me, following_id: ana.id },
+    reports: { reporter_id: me, report_type: 'user', target_id: ana.id, reason: 'directo' },
+    notifications: { user_id: ana.id, type: 'system', content: 'directo' },
+};
+for (const [table, row] of Object.entries(writes)) {
+    const { error } = await bruno.from(table).insert(row);
+    check(`no se escribe en ${table} sin pasar por la API`, error?.code === '42501', error?.code ?? 'se insertó');
+}
 
-// Datos personales
-const { data: emails } = await anon.from('profiles').select('email').limit(5);
-check('sin sesión no se leen correos', !emails?.length);
-const { data: emailsAuth } = await bruno.from('profiles').select('email').neq('id', me).limit(5);
-check('con sesión no se leen correos ajenos', !emailsAuth?.length);
-const { data: reviewers } = await bruno.from('professor_reviews').select('user_id').limit(5);
-check('las reseñas de profesores son anónimas', !reviewers?.length);
-const { data: subjects, error: subjectsError } = await anon.from('user_subjects').select('status').limit(1);
-check('sin sesión no se lee el avance académico', !!subjectsError || !subjects?.length);
-
-// Contadores e integridad de contenido
-const { data: pub } = await admin.from('publications').select('id, likes_count').eq('user_id', me).limit(1).single();
-await bruno.from('publications').update({ likes_count: 9999 }).eq('id', pub.id);
-const { data: pubAfter } = await admin.from('publications').select('likes_count').eq('id', pub.id).single();
-check('un usuario no puede inflar sus likes', pubAfter.likes_count === pub.likes_count);
-await admin.from('publications').update({ likes_count: pub.likes_count }).eq('id', pub.id);
-
-// Mensajes: quien recibe no puede reescribir lo que le mandaron
-const { data: msg } = await admin.from('messages').select('id, content').eq('receiver_id', me).limit(1).single();
-await bruno.from('messages').update({ content: 'alterado' }).eq('id', msg.id);
-const { data: msgAfter } = await admin.from('messages').select('content').eq('id', msg.id).single();
-check('no se puede alterar un mensaje recibido', msgAfter.content === msg.content);
-await admin.from('messages').update({ content: msg.content }).eq('id', msg.id);
-
-// Historias: nada directo, todo por la API
-const { data: stories } = await bruno.from('stories').select('id').limit(1);
-check('las historias no se leen sin pasar por la API', !stories?.length);
-
-// Lo legítimo debe seguir funcionando
-const { data: names, error: namesError } = await bruno.from('profiles').select('id, full_name, avatar_url').limit(3);
-check('sí se leen nombre y foto', !namesError && names.length > 0, namesError?.message);
-const { error: readError } = await bruno.from('messages').update({ is_read: true }).eq('receiver_id', me);
-check('sí se marca un mensaje como leído', !readError, readError?.message);
-const { error: likeError } = await bruno.from('publication_likes').select('user_id').limit(1);
-check('sí se leen likes', !likeError, likeError?.message);
-const { error: followError } = await bruno.from('follows').select('id').eq('following_id', ana.id).limit(1);
-check('sí se leen seguimientos', !followError, followError?.message);
+// Leer: ninguna tabla ni vista, con o sin sesión, salvo lo que se escucha en vivo
+const LIVE = ['messages', 'notifications'];
+const spec = await (await fetch(`${url}/rest/v1/`, { headers: { apikey: process.env.SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${process.env.SUPABASE_SERVICE_ROLE_KEY}` } })).json();
+const tables = Object.keys(spec.definitions);
+check('se revisan todas las tablas', tables.length > 20, `${tables.length}`);
+for (const table of tables) {
+    const [asAnon, asUser] = await Promise.all([anon.from(table).select('*').limit(1), bruno.from(table).select('*').limit(1)]);
+    check(`${table} no se lee sin sesión`, asAnon.error?.code === '42501');
+    if (!LIVE.includes(table)) check(`${table} no se lee con sesión`, asUser.error?.code === '42501');
+}
+const { data: messages, error: messagesError } = await bruno.from('messages').select('sender_id, receiver_id');
+check('solo se escuchan los mensajes propios', !messagesError && messages.length > 0 && messages.every(m => [m.sender_id, m.receiver_id].includes(me)), messagesError?.message);
+const { data: notices, error: noticesError } = await bruno.from('notifications').select('user_id');
+check('solo se escuchan los avisos propios', !noticesError && notices.every(n => n.user_id === me), noticesError?.message);
+const { error: rpcError } = await bruno.rpc('get_conversations', { p_user: ana.id });
+check('no se piden conversaciones ajenas', !!rpcError);
 
 console.log(failed ? `\n${failed} fallas` : '\nTodo en orden');
 process.exit(failed ? 1 : 0);

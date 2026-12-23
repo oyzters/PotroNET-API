@@ -105,14 +105,6 @@ export function notificationTemplate(title: string, body: string): string {
     });
 }
 
-export function friendRequestTemplate(senderName: string): string {
-    return layout({
-        title: `${senderName} quiere conectar contigo`,
-        intro: 'Revisa su perfil y decide si aceptas.',
-        button: { label: 'Ver solicitud', href: `${BASE_URL}/friends` },
-    });
-}
-
 export function warningTemplate(category: string, message: string): string {
     return layout({
         title: 'Recibiste una advertencia',

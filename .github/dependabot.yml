@@ -1,0 +1,11 @@
+# Avisa y propone la actualización cuando una dependencia tiene un hueco de seguridad
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      menores:
+        update-types: [minor, patch]

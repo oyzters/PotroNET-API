@@ -1,5 +1,6 @@
 import type { VercelRequest } from '@vercel/node';
-import { createSupabaseClient, supabaseAdmin } from './supabase';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { supabaseAdmin } from './supabase';
 
 export interface AuthUser {
     id: string;
@@ -7,12 +8,28 @@ export interface AuthUser {
     role: string;
 }
 
-/** Quién manda la petición, separando «sin sesión» de «cuenta suspendida». Casi siempre se quiere getAuthUser. */
-export async function getSession(req: VercelRequest): Promise<{ user: AuthUser | null; banned: boolean }> {
-    const authHeader = req.headers.authorization;
-    if (!authHeader) return { user: null, banned: false };
+interface Session { user: AuthUser | null; banned: boolean }
 
-    const { data: { user }, error } = await createSupabaseClient(authHeader).auth.getUser();
+let authClient: SupabaseClient | null = null;
+const sessions = new WeakMap<object, Promise<Session>>();
+
+/** Quién manda la petición, separando «sin sesión» de «cuenta suspendida». Casi siempre se quiere getAuthUser. */
+export function getSession(req: VercelRequest): Promise<Session> {
+    // El enrutador y la ruta la piden por separado: se resuelve una vez por petición
+    let session = sessions.get(req.headers);
+    if (!session) {
+        session = readSession(req.headers.authorization);
+        sessions.set(req.headers, session);
+    }
+    return session;
+}
+
+async function readSession(authorization?: string): Promise<Session> {
+    const token = authorization?.replace(/^Bearer\s+/i, '');
+    if (!token) return { user: null, banned: false };
+
+    authClient ??= createClient(process.env.SUPABASE_URL!, process.env.SUPABASE_ANON_KEY!, { auth: { persistSession: false, autoRefreshToken: false } });
+    const { data: { user }, error } = await authClient.auth.getUser(token);
     if (error || !user) return { user: null, banned: error?.code === 'user_banned' };
 
     const { data: profile } = await supabaseAdmin
@@ -25,10 +42,6 @@ export async function getSession(req: VercelRequest): Promise<{ user: AuthUser |
 /** Null sin sesión o con la cuenta suspendida, aunque su token siga vigente. */
 export async function getAuthUser(req: VercelRequest): Promise<AuthUser | null> {
     return (await getSession(req)).user;
-}
-
-export function requireAuth(user: AuthUser | null): user is AuthUser {
-    return user !== null;
 }
 
 export function requireAdmin(user: AuthUser | null): boolean {

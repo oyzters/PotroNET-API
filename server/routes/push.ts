@@ -45,7 +45,7 @@ export async function pushSubscribe(req: VercelRequest, res: VercelResponse) {
                 { onConflict: 'user_id,endpoint' }
             );
 
-        if (error) return res.status(400).json({ error: error.message });
+        if (error) throw error;
         return res.status(201).json({ ok: true });
     }
 
@@ -59,7 +59,7 @@ export async function pushSubscribe(req: VercelRequest, res: VercelResponse) {
             .eq('user_id', user.id)
             .eq('endpoint', endpoint);
 
-        if (error) return res.status(400).json({ error: error.message });
+        if (error) throw error;
         return res.status(200).json({ ok: true });
     }
 

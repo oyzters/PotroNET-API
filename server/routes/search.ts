@@ -1,16 +1,8 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser } from '../lib/auth';
+import { serverError } from '../lib/http';
+import { accentPattern } from '../lib/search';
 import { supabaseAdmin } from '../lib/supabase';
-
-const VARIANTS: Record<string, string> = { a: 'aáàä', e: 'eéèë', i: 'iíìï', o: 'oóòö', u: 'uúùü', n: 'nñ' };
-
-/** Expresión para el operador imatch que encuentra «José» al escribir «jose». */
-function accentPattern(text: string): string {
-    return text
-        .normalize('NFD').replace(/\p{Diacritic}/gu, '').toLowerCase()
-        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-        .replace(/[aeioun]/g, letter => `[${VARIANTS[letter]}]`);
-}
 
 // GET /search?q= — con # busca publicaciones con esa etiqueta
 export async function searchAll(req: VercelRequest, res: VercelResponse) {
@@ -55,8 +47,5 @@ export async function searchAll(req: VercelRequest, res: VercelResponse) {
             publications: found, users: users?.data ?? [], professors: professors?.data ?? [],
             resources: resources?.data ?? [], tutoring: tutoring?.data ?? [],
         });
-    } catch (err) {
-        console.error('searchAll:', err);
-        return res.status(500).json({ error: 'Error interno del servidor' });
-    }
+    } catch (err) { return serverError(res, err); }
 }

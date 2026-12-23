@@ -1,5 +1,9 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser, requireAdmin } from '../lib/auth';
+import { logAction } from '../lib/audit';
+import { paging, serverError, text } from '../lib/http';
+import { deleteFiles } from '../lib/r2';
+import { withTargets } from '../lib/reports';
 import { supabaseAdmin } from '../lib/supabase';
 import { sendEmail } from '../lib/email';
 import { warningTemplate, contentRemovedTemplate } from '../lib/email-templates';
@@ -19,29 +23,32 @@ const CATEGORY_LABELS: Record<string, string> = {
     otro: 'Violación a las normas de la comunidad',
 };
 
-/** Log a moderation action to the audit table */
-async function logAction(opts: {
-    moderatorId: string;
-    actionType: string;
-    targetUserId?: string;
-    targetContentId?: string;
-    category?: string;
-    reason?: string;
-    meta?: Record<string, unknown>;
-}) {
-    try {
-        await supabaseAdmin.from('moderation_actions').insert({
-            moderator_id: opts.moderatorId,
-            action_type: opts.actionType,
-            target_user_id: opts.targetUserId || null,
-            target_content_id: opts.targetContentId || '',
-            category: opts.category || 'otro',
-            reason: opts.reason || '',
-            meta: opts.meta || {},
-        });
-    } catch (e) {
-        console.error('[moderation] Failed to log action:', e);
-    }
+const MEDIA_KEY = /^posts\/\d{4}\/\d{2}\/[A-Za-z0-9._-]+$/;
+
+/** Quita una publicación con sus archivos, lo deja en la bitácora y le explica el motivo a quien la escribió. */
+export async function removePublication(moderatorId: string, id: string, category: string, reason: string): Promise<boolean> {
+    const { data: publication } = await supabaseAdmin.from('publications')
+        .select('content, media, author:profiles!publications_user_id_fkey(id, email)').eq('id', id).maybeSingle();
+    if (!publication) return false;
+    const { error } = await supabaseAdmin.from('publications').delete().eq('id', id);
+    if (error) throw error;
+
+    const author = publication.author as unknown as { id: string; email: string };
+    const media: { key?: string }[] = Array.isArray(publication.media) ? publication.media : [];
+    await Promise.all([
+        deleteFiles(media.flatMap(m => m.key && MEDIA_KEY.test(m.key) ? [m.key] : [])),
+        logAction({
+            moderatorId, action: 'delete_publication', targetUserId: author.id, targetContentId: id, category, reason,
+            meta: { content_preview: publication.content.slice(0, 100) },
+        }),
+    ]);
+    notify({
+        userId: author.id, type: 'moderation', url: '/guidelines',
+        title: `Quitamos una de tus publicaciones: ${CATEGORY_LABELS[category]}`,
+        body: reason || 'No cumplía las normas de la comunidad.',
+    });
+    background(sendEmail(author.email, 'Quitamos una de tus publicaciones en PotroNET', contentRemovedTemplate(reason, category)));
+    return true;
 }
 
 // POST /moderation/publications/:id/remove
@@ -55,57 +62,10 @@ export async function moderationRemovePublication(req: VercelRequest, res: Verce
 
     const { category, reason } = req.body;
     if (!category || !VALID_CATEGORIES.includes(category))
-        return res.status(400).json({ error: `category debe ser uno de: ${VALID_CATEGORIES.join(', ')}` });
+        return res.status(400).json({ error: 'Elige un motivo' });
 
-    try {
-        // Get publication + author info before deleting
-        const { data: pub } = await supabaseAdmin
-            .from('publications')
-            .select('id, user_id, content, author:profiles!publications_user_id_fkey(id, email, full_name)')
-            .eq('id', id)
-            .single();
-
-        if (!pub) return res.status(404).json({ error: 'Publicación no encontrada' });
-
-        const authorRaw = Array.isArray(pub.author) ? pub.author[0] : pub.author;
-        const author = authorRaw as { id: string; email: string; full_name: string };
-
-        // Delete
-        const { error } = await supabaseAdmin.from('publications').delete().eq('id', id);
-        if (error) return res.status(400).json({ error: error.message });
-
-        // Audit log
-        await logAction({
-            moderatorId: user.id,
-            actionType: 'delete_publication',
-            targetUserId: author.id,
-            targetContentId: id,
-            category,
-            reason: reason || '',
-            meta: { content_preview: pub.content?.slice(0, 100) },
-        });
-
-        // In-app notification to author
-        const categoryLabel = CATEGORY_LABELS[category];
-        notify({
-            userId: author.id,
-            type: 'moderation',
-            title: `Quitamos una de tus publicaciones: ${categoryLabel}`,
-            body: reason || 'Un moderador eliminó tu publicación por violar las normas de la comunidad.',
-            url: '/guidelines',
-        });
-
-        // Email notification (background)
-        background(sendEmail(
-            author.email,
-            'Quitamos una de tus publicaciones en PotroNET',
-            contentRemovedTemplate(reason || '', category)
-        ));
-
-        return res.status(200).json({ message: 'Publicación eliminada y usuario notificado' });
-    } catch {
-        return res.status(500).json({ error: 'Error interno del servidor' });
-    }
+    if (!await removePublication(user.id, id, category, text(reason).slice(0, 500))) return res.status(404).json({ error: 'Publicación no encontrada' });
+    return res.status(200).json({ message: 'Publicación eliminada' });
 }
 
 // POST /moderation/comments/:id/remove
@@ -117,7 +77,8 @@ export async function moderationRemoveComment(req: VercelRequest, res: VercelRes
     if (!user) return res.status(401).json({ error: 'No autenticado' });
     if (!requireAdmin(user)) return res.status(403).json({ error: 'Se requieren permisos de moderador' });
 
-    const { reason, category } = req.body;
+    const { reason, category = 'otro' } = req.body ?? {};
+    if (!VALID_CATEGORIES.includes(category)) return res.status(400).json({ error: 'Elige un motivo' });
 
     try {
         const { data: comment } = await supabaseAdmin
@@ -129,21 +90,24 @@ export async function moderationRemoveComment(req: VercelRequest, res: VercelRes
         if (!comment) return res.status(404).json({ error: 'Comentario no encontrado' });
 
         const { error } = await supabaseAdmin.from('publication_comments').delete().eq('id', id);
-        if (error) return res.status(400).json({ error: error.message });
+        if (error) throw error;
 
         await logAction({
             moderatorId: user.id,
-            actionType: 'delete_comment',
+            action: 'delete_comment',
             targetUserId: comment.user_id,
             targetContentId: id,
             category: category || 'otro',
             reason: reason || '',
+            meta: { content_preview: comment.content.slice(0, 100) },
+        });
+        notify({
+            userId: comment.user_id, type: 'moderation', url: '/guidelines',
+            title: 'Quitamos uno de tus comentarios', body: text(reason) || 'No cumplía las normas de la comunidad.',
         });
 
         return res.status(200).json({ message: 'Comentario eliminado' });
-    } catch {
-        return res.status(500).json({ error: 'Error interno del servidor' });
-    }
+    } catch (err) { return serverError(res, err); }
 }
 
 // POST /moderation/users/:id/warn
@@ -157,7 +121,7 @@ export async function moderationWarnUser(req: VercelRequest, res: VercelResponse
 
     const { category, message } = req.body;
     if (!category || !VALID_CATEGORIES.includes(category))
-        return res.status(400).json({ error: `category debe ser uno de: ${VALID_CATEGORIES.join(', ')}` });
+        return res.status(400).json({ error: 'Elige un motivo' });
     if (!message?.trim())
         return res.status(400).json({ error: 'El mensaje de advertencia es requerido' });
 
@@ -170,7 +134,7 @@ export async function moderationWarnUser(req: VercelRequest, res: VercelResponse
             .single();
 
         if (!targetUser) return res.status(404).json({ error: 'Usuario no encontrado' });
-        if (targetUser.is_banned) return res.status(400).json({ error: 'El usuario ya está baneado' });
+        if (targetUser.is_banned) return res.status(400).json({ error: 'Esta cuenta ya está suspendida' });
 
         // Insert warning
         const { data: warning, error } = await supabaseAdmin
@@ -178,12 +142,12 @@ export async function moderationWarnUser(req: VercelRequest, res: VercelResponse
             .insert({ user_id: id, issued_by: user.id, category, message: message.trim() })
             .select()
             .single();
-        if (error) return res.status(400).json({ error: error.message });
+        if (error) throw error;
 
         // Audit log
         await logAction({
             moderatorId: user.id,
-            actionType: 'warn_user',
+            action: 'warn_user',
             targetUserId: id,
             category,
             reason: message.trim(),
@@ -207,9 +171,7 @@ export async function moderationWarnUser(req: VercelRequest, res: VercelResponse
         ));
 
         return res.status(201).json({ warning });
-    } catch {
-        return res.status(500).json({ error: 'Error interno del servidor' });
-    }
+    } catch (err) { return serverError(res, err); }
 }
 
 // GET /moderation/stats
@@ -243,9 +205,7 @@ export async function moderationStats(req: VercelRequest, res: VercelResponse) {
             },
             recentActions: recentActions.data || [],
         });
-    } catch {
-        return res.status(500).json({ error: 'Error interno del servidor' });
-    }
+    } catch (err) { return serverError(res, err); }
 }
 
 // GET /moderation/reports
@@ -267,11 +227,9 @@ export async function moderationReports(req: VercelRequest, res: VercelResponse)
             .order('created_at', { ascending: false })
             .limit(limit);
 
-        if (error) return res.status(400).json({ error: error.message });
-        return res.status(200).json({ reports: data || [], total: count || 0 });
-    } catch {
-        return res.status(500).json({ error: 'Error interno del servidor' });
-    }
+        if (error) throw error;
+        return res.status(200).json({ reports: await withTargets(data), total: count || 0 });
+    } catch (err) { return serverError(res, err); }
 }
 
 // PATCH /moderation/reports/:id
@@ -286,29 +244,27 @@ export async function moderationResolveReport(req: VercelRequest, res: VercelRes
     const { status, resolution_note } = req.body;
     const validStatuses = ['reviewed', 'resolved', 'dismissed'];
     if (!status || !validStatuses.includes(status))
-        return res.status(400).json({ error: `status debe ser: ${validStatuses.join(', ')}` });
+        return res.status(400).json({ error: 'Estado inválido' });
 
     try {
         const { data, error } = await supabaseAdmin
             .from('reports')
-            .update({ status, reviewed_by: user.id, resolution_note: resolution_note || '' })
+            .update({ status, reviewed_by: user.id, resolved_at: new Date().toISOString(), resolution_note: resolution_note || '' })
             .eq('id', id)
             .select()
             .single();
 
-        if (error) return res.status(400).json({ error: error.message });
+        if (error) throw error;
 
         await logAction({
             moderatorId: user.id,
-            actionType: status === 'dismissed' ? 'dismiss_report' : 'resolve_report',
+            action: status === 'dismissed' ? 'dismiss_report' : 'resolve_report',
             targetContentId: id,
             reason: resolution_note || '',
         });
 
         return res.status(200).json({ report: data });
-    } catch {
-        return res.status(500).json({ error: 'Error interno del servidor' });
-    }
+    } catch (err) { return serverError(res, err); }
 }
 
 // GET /moderation/users/:id/history
@@ -342,9 +298,7 @@ export async function moderationUserHistory(req: VercelRequest, res: VercelRespo
             actions: actions.data || [],
             reports: reports.data || [],
         });
-    } catch {
-        return res.status(500).json({ error: 'Error interno del servidor' });
-    }
+    } catch (err) { return serverError(res, err); }
 }
 
 // GET /moderation/log  (sudo only)
@@ -356,9 +310,7 @@ export async function moderationLog(req: VercelRequest, res: VercelResponse) {
     if (user.role !== 'sudo') return res.status(403).json({ error: 'Solo sudo puede ver el log completo' });
 
     try {
-        const page = parseInt(req.query.page as string) || 1;
-        const limit = parseInt(req.query.limit as string) || 25;
-        const offset = (page - 1) * limit;
+        const { page, limit, from: offset } = paging(req, 25);
         const actionType = req.query.action_type as string;
 
         let query = supabaseAdmin
@@ -374,13 +326,11 @@ export async function moderationLog(req: VercelRequest, res: VercelResponse) {
         if (actionType) query = query.eq('action_type', actionType);
 
         const { data, error, count } = await query;
-        if (error) return res.status(400).json({ error: error.message });
+        if (error) throw error;
 
         return res.status(200).json({
             actions: data || [],
             pagination: { page, limit, total: count || 0, totalPages: Math.ceil((count || 0) / limit) },
         });
-    } catch {
-        return res.status(500).json({ error: 'Error interno del servidor' });
-    }
+    } catch (err) { return serverError(res, err); }
 }

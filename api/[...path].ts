@@ -1,25 +1,25 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { cors } from '../server/lib/cors';
+import { getAuthUser } from '../server/lib/auth';
 import { rateLimit } from '../server/lib/rate-limit';
 
 // Route imports
 import { login, register, me, forgotPassword, resendVerification } from '../server/routes/auth';
 import { listCareers } from '../server/routes/careers';
-import { friendsIndex, friendById } from '../server/routes/friends';
 import { followsIndex, followStatus, followById, friendsList } from '../server/routes/follows';
 import { rankingsIndex } from '../server/routes/rankings';
 import { messagesIndex, messagesByUser } from '../server/routes/messages';
 import { notificationsIndex, unreadCounts } from '../server/routes/notifications';
 import { professorsList, professorById, professorRequests, professorReviews, professorNicknameSuggestions } from '../server/routes/professors';
-import { profilesList, profileSuggestions, profileById } from '../server/routes/profiles';
+import { profileSuggestions, profileById } from '../server/routes/profiles';
 import { publicationsIndex, publicationById, publicationLike, publicationComments, publicationCommentById } from '../server/routes/publications';
 import { reportsIndex } from '../server/routes/reports';
-import { resourcesIndex } from '../server/routes/resources';
+import { resourcesIndex, resourceById } from '../server/routes/resources';
 import { uploadsSignedUrl } from '../server/routes/uploads';
 import { searchAll } from '../server/routes/search';
 import { subjectsIndex, subjectsUser } from '../server/routes/subjects';
 import { schedulesIndex, scheduleById } from '../server/routes/schedules';
-import { tutoringIndex, tutoringRequests, tutoringSessions, tutoringSessionById } from '../server/routes/tutoring';
+import { tutoringIndex, tutoringOfferById, tutoringSessions, tutoringSessionById } from '../server/routes/tutoring';
 import { settingsIndex } from '../server/routes/settings';
 import { adminStats, adminUsers, adminReports, adminPublications, adminProfessorRequests, adminNotifications, adminSubjects, adminProfessors, adminNicknameSuggestions } from '../server/routes/admin';
 import { moderationRemovePublication, moderationRemoveComment, moderationWarnUser, moderationStats, moderationReports, moderationResolveReport, moderationUserHistory, moderationLog } from '../server/routes/moderation.routes';
@@ -33,6 +33,9 @@ function health(_req: VercelRequest, res: VercelResponse) {
         version: '1.0.0', timestamp: new Date().toISOString(),
     });
 }
+
+// Todo lo demás pide sesión: PotroNET es solo para la comunidad
+const PUBLIC = new Set(['health', 'auth', 'careers', 'push']);
 
 // Route definitions: [pattern, handler]
 // Patterns with :param are matched dynamically
@@ -56,10 +59,6 @@ const routes: Route[] = [
 
     // Careers
     { pattern: ['careers'], handler: listCareers },
-
-    // Friends (legacy)
-    { pattern: ['friends'], handler: friendsIndex },
-    { pattern: ['friends', ':id'], handler: friendById },
 
     // Follows
     { pattern: ['follows', 'friends'], handler: friendsList },
@@ -91,7 +90,6 @@ const routes: Route[] = [
 
     // Profiles
     { pattern: ['profiles', 'suggestions'], handler: profileSuggestions },
-    { pattern: ['profiles'], handler: profilesList },
     { pattern: ['profiles', ':id'], handler: profileById },
 
     // Publications (specific routes before parameterized)
@@ -114,6 +112,7 @@ const routes: Route[] = [
 
     // Resources
     { pattern: ['resources'], handler: resourcesIndex },
+    { pattern: ['resources', ':id'], handler: resourceById },
 
     // Uploads (direct-to-R2 signed URLs)
     { pattern: ['uploads', 'signed-url'], handler: uploadsSignedUrl },
@@ -135,8 +134,8 @@ const routes: Route[] = [
     // Tutoring
     { pattern: ['tutoring', 'sessions', ':id'], handler: tutoringSessionById },
     { pattern: ['tutoring', 'sessions'], handler: tutoringSessions },
-    { pattern: ['tutoring', 'requests'], handler: tutoringRequests },
     { pattern: ['tutoring'], handler: tutoringIndex },
+    { pattern: ['tutoring', ':id'], handler: tutoringOfferById },
 
     // Admin
     { pattern: ['admin', 'stats'], handler: adminStats },
@@ -221,6 +220,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     try {
+        if (!PUBLIC.has(pathSegments[0]) && !await getAuthUser(req)) return res.status(401).json({ error: 'No autenticado' });
         await matched.handler(req, res, ...matched.params);
     } catch (err) {
         console.error(`Error in /api/${pathSegments.join('/')}:`, err);

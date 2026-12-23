@@ -1,4 +1,4 @@
-import { DeleteObjectsCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectsCommand, GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 
 // Lazy singleton for R2 S3-compatible client
 let _client: S3Client | null = null;
@@ -54,4 +54,33 @@ export async function deleteFiles(keys: string[]): Promise<void> {
             }));
         } catch (err) { console.error('deleteFiles:', err); }
     }
+}
+
+export const MAX_BYTES = { image: 10 * 1024 * 1024, video: 50 * 1024 * 1024 } as const;
+
+/** Lee los primeros bytes: el tipo que declara quien sube no prueba nada. */
+function sniff(bytes: Uint8Array): 'image' | 'video' | null {
+    const ascii = (from: number, to: number) => String.fromCharCode(...bytes.slice(from, to));
+    if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image';
+    if (bytes[0] === 0x89 && ascii(1, 4) === 'PNG') return 'image';
+    if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP') return 'image';
+    if (ascii(4, 8) === 'ftyp') return 'video';
+    if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) return 'video';
+    return null;
+}
+
+/** El archivo existe, es la foto o el video que dice ser y no pasa del límite. Si no, se borra. */
+export async function isRealMedia(key: string, type?: string): Promise<boolean> {
+    let valid = false;
+    try {
+        const file = await getR2Client().send(new GetObjectCommand({ Bucket: getR2Bucket(), Key: key, Range: 'bytes=0-15' }));
+        const kind = sniff(await file.Body!.transformToByteArray());
+        const size = Number(file.ContentRange?.split('/')[1] ?? file.ContentLength);
+        valid = kind !== null && (!type || kind === type) && size <= MAX_BYTES[kind];
+    } catch (err) {
+        if ((err as Error).name === 'NoSuchKey') return false;
+        throw err;
+    }
+    if (!valid) await deleteFiles([key]);
+    return valid;
 }

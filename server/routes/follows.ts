@@ -1,8 +1,10 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser } from '../lib/auth';
-import { createSupabaseClient, supabaseAdmin, getSupabaseAdmin } from '../lib/supabase';
+import { supabaseAdmin } from '../lib/supabase';
 import { getName, notify } from '../lib/notify';
 import { getFriendIds } from '../lib/friends';
+import { paging, serverError } from '../lib/http';
+import { isValidUUID } from '../lib/validate';
 
 // GET|POST /follows
 export async function followsIndex(req: VercelRequest, res: VercelResponse) {
@@ -21,11 +23,9 @@ export async function followStatus(req: VercelRequest, res: VercelResponse, targ
     if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
 
     try {
-        const admin = getSupabaseAdmin();
-
         const [{ data: iFollow }, { data: followsMe }] = await Promise.all([
-            admin.from('follows').select('id').eq('follower_id', user.id).eq('following_id', targetId).maybeSingle(),
-            admin.from('follows').select('id').eq('follower_id', targetId).eq('following_id', user.id).maybeSingle(),
+            supabaseAdmin.from('follows').select('id').eq('follower_id', user.id).eq('following_id', targetId).maybeSingle(),
+            supabaseAdmin.from('follows').select('id').eq('follower_id', targetId).eq('following_id', user.id).maybeSingle(),
         ]);
 
         let status: 'none' | 'following' | 'follows_you' | 'friends' = 'none';
@@ -34,13 +34,14 @@ export async function followStatus(req: VercelRequest, res: VercelResponse, targ
         else if (followsMe) status = 'follows_you';
 
         return res.status(200).json({ status });
-    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    } catch (err) { return serverError(res, err); }
 }
 
 // DELETE /follows/:userId
 export async function followById(req: VercelRequest, res: VercelResponse, targetId: string) {
     const user = await getAuthUser(req);
     if (!user) return res.status(401).json({ error: 'No autenticado' });
+    if (!isValidUUID(targetId)) return res.status(400).json({ error: 'Persona inválida' });
 
     if (req.method === 'DELETE') return followDelete(req, res, user.id, targetId);
     return res.status(405).json({ error: 'Method not allowed' });
@@ -50,49 +51,47 @@ export async function followById(req: VercelRequest, res: VercelResponse, target
 
 async function followsGet(req: VercelRequest, res: VercelResponse, userId: string) {
     try {
-        const admin = getSupabaseAdmin();
         const type = (req.query.type as string) || 'friends';
         const targetUserId = (req.query.user_id as string) || userId;
-        const page = parseInt(req.query.page as string) || 1;
-        const limit = Math.min(parseInt(req.query.limit as string) || 20, 50);
-        const offset = (page - 1) * limit;
+        if (!isValidUUID(targetUserId)) return res.status(400).json({ error: 'Persona inválida' });
+        const { page, limit, from: offset } = paging(req);
 
         // Helper: fetch profile details for a list of user IDs
         async function getProfiles(ids: string[]) {
             if (ids.length === 0) return [];
-            const { data } = await admin
+            const { data } = await supabaseAdmin
                 .from('profiles')
-                .select('id, full_name, avatar_url, email, bio, career:careers(id, name)')
+                .select('id, full_name, avatar_url, bio, career:careers(id, name)')
                 .in('id', ids);
             return data || [];
         }
 
         if (type === 'followers') {
-            const { data, error, count } = await admin
+            const { data, error, count } = await supabaseAdmin
                 .from('follows')
                 .select('follower_id', { count: 'exact' })
                 .eq('following_id', targetUserId)
                 .order('created_at', { ascending: false })
                 .range(offset, offset + limit - 1);
-            if (error) return res.status(400).json({ error: error.message });
+            if (error) throw error;
             const users = await getProfiles((data || []).map(f => f.follower_id));
             return res.status(200).json({ users, pagination: { page, totalPages: Math.ceil((count || 0) / limit), total: count || 0 } });
         }
 
         if (type === 'following') {
-            const { data, error, count } = await admin
+            const { data, error, count } = await supabaseAdmin
                 .from('follows')
                 .select('following_id', { count: 'exact' })
                 .eq('follower_id', targetUserId)
                 .order('created_at', { ascending: false })
                 .range(offset, offset + limit - 1);
-            if (error) return res.status(400).json({ error: error.message });
+            if (error) throw error;
             const users = await getProfiles((data || []).map(f => f.following_id));
             return res.status(200).json({ users, pagination: { page, totalPages: Math.ceil((count || 0) / limit), total: count || 0 } });
         }
 
         // type === 'friends' — mutual follows
-        const { data: iFollow } = await admin
+        const { data: iFollow } = await supabaseAdmin
             .from('follows')
             .select('following_id')
             .eq('follower_id', targetUserId);
@@ -103,7 +102,7 @@ async function followsGet(req: VercelRequest, res: VercelResponse, userId: strin
         }
 
         // Who among those also follows targetUserId back?
-        const { data: mutual, count } = await admin
+        const { data: mutual, count } = await supabaseAdmin
             .from('follows')
             .select('follower_id', { count: 'exact' })
             .eq('following_id', targetUserId)
@@ -114,30 +113,31 @@ async function followsGet(req: VercelRequest, res: VercelResponse, userId: strin
         const users = await getProfiles((mutual || []).map(f => f.follower_id));
         return res.status(200).json({ users, pagination: { page, totalPages: Math.ceil((count || 0) / limit), total: count || 0 } });
 
-    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    } catch (err) { return serverError(res, err); }
 }
 
 async function followsPost(req: VercelRequest, res: VercelResponse, userId: string) {
     const following_id = req.body.following_id;
-    if (!following_id) return res.status(400).json({ error: 'following_id is required' });
+    if (!isValidUUID(following_id)) return res.status(400).json({ error: 'Persona inválida' });
     if (following_id === userId) return res.status(400).json({ error: 'No puedes seguirte a ti mismo' });
 
     try {
-        const supabase = createSupabaseClient(req.headers.authorization);
+        const { data: target } = await supabaseAdmin.from('profiles').select('is_banned').eq('id', following_id).maybeSingle();
+        if (!target || target.is_banned) return res.status(404).json({ error: 'Esa persona ya no está en PotroNET' });
 
         // Check if already following
-        const { data: existing } = await supabase
+        const { data: existing } = await supabaseAdmin
             .from('follows').select('id')
             .eq('follower_id', userId).eq('following_id', following_id)
             .maybeSingle();
         if (existing) return res.status(400).json({ error: 'Ya sigues a este usuario' });
 
-        const { data, error } = await supabase
+        const { data, error } = await supabaseAdmin
             .from('follows').insert({ follower_id: userId, following_id }).select().single();
-        if (error) return res.status(400).json({ error: error.message });
+        if (error) throw error;
 
         // Check if now mutual (friends)
-        const { data: reverse } = await supabase
+        const { data: reverse } = await supabaseAdmin
             .from('follows').select('id')
             .eq('follower_id', following_id).eq('following_id', userId)
             .maybeSingle();
@@ -160,20 +160,18 @@ async function followsPost(req: VercelRequest, res: VercelResponse, userId: stri
         }
 
         return res.status(201).json({ follow: data, is_friends: isFriends });
-    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    } catch (err) { return serverError(res, err); }
 }
 
 async function followDelete(req: VercelRequest, res: VercelResponse, userId: string, targetId: string) {
     try {
-        const supabase = createSupabaseClient(req.headers.authorization);
-
-        const { error } = await supabase
+        const { error } = await supabaseAdmin
             .from('follows').delete()
             .eq('follower_id', userId).eq('following_id', targetId);
-        if (error) return res.status(400).json({ error: error.message });
+        if (error) throw error;
 
         return res.status(200).json({ message: 'Dejaste de seguir al usuario' });
-    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+    } catch (err) { return serverError(res, err); }
 }
 
 // GET /follows/friends — a quién sigo y me sigue de vuelta
@@ -190,8 +188,5 @@ export async function friendsList(req: VercelRequest, res: VercelResponse) {
             .in('id', ids).eq('is_banned', false).order('full_name');
         if (error) throw error;
         return res.status(200).json({ friends: data });
-    } catch (err) {
-        console.error('friendsList:', err);
-        return res.status(500).json({ error: 'Error interno del servidor' });
-    }
+    } catch (err) { return serverError(res, err); }
 }

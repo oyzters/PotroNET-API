@@ -3,7 +3,7 @@ import { getAuthUser } from '../lib/auth';
 import { areFriends, getFriendIds } from '../lib/friends';
 import { getName, notify } from '../lib/notify';
 import { validateContent } from '../lib/moderation';
-import { buildPublicUrl, deleteFiles } from '../lib/r2';
+import { buildPublicUrl, deleteFiles, isRealMedia } from '../lib/r2';
 import { supabaseAdmin } from '../lib/supabase';
 import { isValidUUID } from '../lib/validate';
 
@@ -134,6 +134,8 @@ export async function storiesCreate(req: VercelRequest, res: VercelResponse) {
         ]);
         if ((count || 0) >= MAX_ACTIVE) return res.status(400).json({ error: `Puedes tener hasta ${MAX_ACTIVE} historias a la vez` });
         if (reused) return res.status(400).json({ error: 'Archivo inválido' });
+
+        if (!await isRealMedia(media_key, media_type)) return res.status(400).json({ error: 'No pudimos leer el archivo. Vuelve a subirlo.' });
 
         // Solo se menciona a amistades: son las únicas que pueden ver la historia
         const friendIds = new Set(await getFriendIds(user.id));
