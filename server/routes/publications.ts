@@ -35,6 +35,8 @@ async function publicationsGet(req: VercelRequest, res: VercelResponse) {
             .order('created_at', { ascending: false }).range(offset, offset + limit - 1);
 
         if (tag) query = query.contains('tags', [tag]);
+        // Solo lo que tiene foto o video: Reels y Explorar
+        if (req.query.media === 'true') query = query.or('image_url.not.is.null,media.neq.[]');
         if (userId) {
             if (!isValidUUID(userId)) return res.status(400).json({ error: 'user_id inválido' });
             query = query.eq('user_id', userId);

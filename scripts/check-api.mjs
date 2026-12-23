@@ -147,6 +147,8 @@ const disguised = await upload(fake.length, fake);
 expect('una página disfrazada de foto se rechaza', await bruno('POST', '/publications', { content: tag, media: [{ key: disguised.key, type: 'image' }] }), 400);
 const withPhoto = await bruno('POST', '/publications', { content: tag, media: [{ key: good.key, type: 'image' }] });
 expect('la foto real se publica', withPhoto, 201);
+const visual = (await bruno('GET', '/publications?media=true&limit=50')).publications;
+check('Reels y Explorar traen solo fotos y videos', visual.some(p => p.id === withPhoto.publication?.id) && !visual.some(p => p.id === post.id) && visual.every(p => p.image_url || p.media?.length));
 await bruno('DELETE', `/publications/${withPhoto.publication?.id}`);
 
 // Moderación y administración
