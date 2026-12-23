@@ -6,13 +6,13 @@ import { rateLimit } from '../server/lib/rate-limit';
 import { login, register, me, forgotPassword, resendVerification } from '../server/routes/auth';
 import { listCareers } from '../server/routes/careers';
 import { friendsIndex, friendById } from '../server/routes/friends';
-import { followsIndex, followStatus, followById } from '../server/routes/follows';
+import { followsIndex, followStatus, followById, friendsList } from '../server/routes/follows';
 import { rankingsIndex } from '../server/routes/rankings';
 import { messagesIndex, messagesByUser } from '../server/routes/messages';
-import { notificationsIndex } from '../server/routes/notifications';
+import { notificationsIndex, unreadCounts } from '../server/routes/notifications';
 import { professorsList, professorById, professorRequests, professorReviews, professorNicknameSuggestions } from '../server/routes/professors';
-import { profilesList, profileById } from '../server/routes/profiles';
-import { publicationsIndex, publicationById, publicationLike, publicationComments } from '../server/routes/publications';
+import { profilesList, profileSuggestions, profileById } from '../server/routes/profiles';
+import { publicationsIndex, publicationById, publicationLike, publicationComments, publicationCommentById } from '../server/routes/publications';
 import { reportsIndex } from '../server/routes/reports';
 import { resourcesIndex } from '../server/routes/resources';
 import { uploadsSignedUrl } from '../server/routes/uploads';
@@ -24,6 +24,7 @@ import { settingsIndex } from '../server/routes/settings';
 import { adminStats, adminUsers, adminReports, adminPublications, adminProfessorRequests, adminNotifications, adminSubjects, adminProfessors, adminNicknameSuggestions } from '../server/routes/admin';
 import { moderationRemovePublication, moderationRemoveComment, moderationWarnUser, moderationStats, moderationReports, moderationResolveReport, moderationUserHistory, moderationLog } from '../server/routes/moderation.routes';
 import { pushPublicKey, pushSubscribe } from '../server/routes/push';
+import { storiesFeed, storiesCreate, storiesDelete, storiesMarkViewed, storiesReact, storiesViewers } from '../server/routes/stories';
 
 // Health check handler
 function health(_req: VercelRequest, res: VercelResponse) {
@@ -61,6 +62,7 @@ const routes: Route[] = [
     { pattern: ['friends', ':id'], handler: friendById },
 
     // Follows
+    { pattern: ['follows', 'friends'], handler: friendsList },
     { pattern: ['follows', 'status', ':userId'], handler: followStatus },
     { pattern: ['follows'], handler: followsIndex },
     { pattern: ['follows', ':userId'], handler: followById },
@@ -74,6 +76,7 @@ const routes: Route[] = [
 
     // Notifications
     { pattern: ['notifications'], handler: notificationsIndex },
+    { pattern: ['unread'], handler: unreadCounts },
 
     // Push notifications (Web Push)
     { pattern: ['push', 'public-key'], handler: pushPublicKey },
@@ -87,14 +90,24 @@ const routes: Route[] = [
     { pattern: ['professors', ':id', 'nickname-suggestions'], handler: professorNicknameSuggestions },
 
     // Profiles
+    { pattern: ['profiles', 'suggestions'], handler: profileSuggestions },
     { pattern: ['profiles'], handler: profilesList },
     { pattern: ['profiles', ':id'], handler: profileById },
 
     // Publications (specific routes before parameterized)
     { pattern: ['publications', ':id', 'likes'], handler: publicationLike },
+    { pattern: ['publications', ':id', 'comments', ':commentId'], handler: publicationCommentById },
     { pattern: ['publications', ':id', 'comments'], handler: publicationComments },
     { pattern: ['publications'], handler: publicationsIndex },
     { pattern: ['publications', ':id'], handler: publicationById },
+
+    // Stories
+    { pattern: ['stories', 'feed'], handler: storiesFeed },
+    { pattern: ['stories', ':id', 'view'], handler: (req, res, id) => storiesMarkViewed(req, res, id) },
+    { pattern: ['stories', ':id', 'react'], handler: (req, res, id) => storiesReact(req, res, id) },
+    { pattern: ['stories', ':id', 'viewers'], handler: (req, res, id) => storiesViewers(req, res, id) },
+    { pattern: ['stories'], handler: storiesCreate },
+    { pattern: ['stories', ':id'], handler: (req, res, id) => storiesDelete(req, res, id) },
 
     // Reports
     { pattern: ['reports'], handler: reportsIndex },

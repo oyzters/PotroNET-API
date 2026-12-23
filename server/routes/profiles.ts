@@ -21,6 +21,43 @@ export async function profilesList(req: VercelRequest, res: VercelResponse) {
     } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
 }
 
+// GET /profiles/suggestions — gente que aún no sigues; primero la de tu carrera
+export async function profileSuggestions(req: VercelRequest, res: VercelResponse) {
+    if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
+    const user = await getAuthUser(req);
+    if (!user) return res.status(401).json({ error: 'No autenticado' });
+
+    const limit = Math.min(Math.max(parseInt(req.query.limit as string) || 10, 1), 20);
+    try {
+        const [{ data: follows }, { data: me }] = await Promise.all([
+            supabaseAdmin.from('follows').select('following_id').eq('follower_id', user.id),
+            supabaseAdmin.from('profiles').select('career_id').eq('id', user.id).single(),
+        ]);
+        const excluded = new Set([user.id, ...(follows || []).map(f => f.following_id)]);
+        const fields = 'id, full_name, avatar_url, career:careers(id, name)';
+
+        // Se piden de más porque los que ya sigues se descartan aquí y no en la URL.
+        const pick = async (sameCareer: boolean) => {
+            let query = supabaseAdmin.from('profiles').select(fields)
+                .eq('is_banned', false)
+                .order('followers_count', { ascending: false })
+                .limit(limit + excluded.size);
+            if (me?.career_id) {
+                query = sameCareer
+                    ? query.eq('career_id', me.career_id)
+                    : query.or(`career_id.neq.${me.career_id},career_id.is.null`);
+            }
+            const { data, error } = await query;
+            if (error) throw error;
+            return (data || []).filter(p => !excluded.has(p.id));
+        };
+
+        const profiles = me?.career_id ? await pick(true) : [];
+        if (profiles.length < limit) profiles.push(...await pick(false));
+        return res.status(200).json({ profiles: profiles.slice(0, limit) });
+    } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+}
+
 // GET|PATCH /profiles/:id
 export async function profileById(req: VercelRequest, res: VercelResponse, id: string) {
     if (req.method === 'GET') return profileGet(res, id);

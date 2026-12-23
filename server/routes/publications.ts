@@ -1,8 +1,16 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser } from '../lib/auth';
-import { createSupabaseClient } from '../lib/supabase';
+import { createSupabaseClient, supabaseAdmin } from '../lib/supabase';
 import { validateContent } from '../lib/moderation';
+import { buildPublicUrl, deleteFiles } from '../lib/r2';
 import { isValidUUID } from '../lib/validate';
+
+const MEDIA_KEY = /^posts\/\d{4}\/\d{2}\/[A-Za-z0-9._-]+$/;
+
+/** Las etiquetas son los #temas del texto, así nunca se desfasan al editar. */
+function hashtagsIn(text: string): string[] {
+    return [...new Set([...text.matchAll(/#([\p{L}\p{N}_]+)/gu)].map(match => match[1].toLowerCase()))];
+}
 
 // GET|POST /publications
 export async function publicationsIndex(req: VercelRequest, res: VercelResponse) {
@@ -15,15 +23,15 @@ async function publicationsGet(req: VercelRequest, res: VercelResponse) {
     try {
         const user = await getAuthUser(req);
         const supabase = createSupabaseClient(req.headers.authorization);
-        const page = parseInt(req.query.page as string) || 1;
-        const limit = parseInt(req.query.limit as string) || 20;
+        const page = Math.max(parseInt(req.query.page as string) || 1, 1);
+        const limit = Math.min(Math.max(parseInt(req.query.limit as string) || 20, 1), 50);
         const tag = req.query.tag as string;
         const userId = req.query.user_id as string;
         const offset = (page - 1) * limit;
 
         let query = supabase
             .from('publications')
-            .select(`*, author:profiles!publications_user_id_fkey(id, full_name, avatar_url, email)`, { count: 'exact' })
+            .select(`*, author:profiles!publications_user_id_fkey(id, full_name, avatar_url, role)`, { count: 'exact' })
             .order('created_at', { ascending: false }).range(offset, offset + limit - 1);
 
         if (tag) query = query.contains('tags', [tag]);
@@ -59,41 +67,16 @@ async function publicationsPost(req: VercelRequest, res: VercelResponse) {
     const user = await getAuthUser(req);
     if (!user) return res.status(401).json({ error: 'No autenticado' });
 
-    const { content, tags, media, image_url } = req.body;
+    const { content, media } = req.body || {};
     const contentStr = typeof content === 'string' ? content : '';
     const trimmedContent = contentStr.trim();
 
-    // Validate and clean media array (max 4 items). Items may include an optional R2 `key`.
-    type IncomingMedia = { type?: unknown; url?: unknown; key?: unknown };
-    let cleanMedia: Array<{ type: string; url: string; key?: string }> = [];
-    if (Array.isArray(media)) {
-        cleanMedia = (media as IncomingMedia[])
-            .filter((m) =>
-                m && typeof m.url === 'string' && (m.url as string).trim() &&
-                typeof m.type === 'string' && ['image', 'video'].includes(m.type as string)
-            )
-            .slice(0, 4)
-            .map((m) => {
-                const item: { type: string; url: string; key?: string } = {
-                    type: m.type as string,
-                    url: (m.url as string).trim(),
-                };
-                if (typeof m.key === 'string' && (m.key as string).trim()) {
-                    item.key = (m.key as string).trim();
-                }
-                return item;
-            });
-    } else if (image_url && typeof image_url === 'string') {
-        // Backward compat: single image_url → media array
-        cleanMedia = [{ type: 'image', url: image_url }];
+    // Solo archivos subidos por la app: la URL sale de la llave, nunca del cliente
+    const incoming: any[] = Array.isArray(media) ? media.slice(0, 4) : [];
+    if (incoming.some(m => typeof m?.key !== 'string' || !MEDIA_KEY.test(m.key) || !['image', 'video'].includes(m.type))) {
+        return res.status(400).json({ error: 'Archivo inválido' });
     }
-
-    // Ownership check: any key must live under posts/ prefix (R2 path no longer includes user ID)
-    for (const m of cleanMedia) {
-        if (m.key && !m.key.startsWith('posts/')) {
-            return res.status(403).json({ error: 'Ruta de archivo inválida' });
-        }
-    }
+    const cleanMedia = incoming.map(m => ({ type: m.type as string, key: m.key as string, url: buildPublicUrl(m.key) }));
 
     // Content is required only when there is no media attached
     if (!trimmedContent && cleanMedia.length === 0) {
@@ -107,15 +90,12 @@ async function publicationsPost(req: VercelRequest, res: VercelResponse) {
         if (!moderation.valid) return res.status(400).json({ error: moderation.reason });
     }
 
-    const cleanTags = Array.isArray(tags)
-        ? tags.map((t: string) => t.toLowerCase().replace(/[^a-záéíóúñ0-9]/g, '').trim()).filter(Boolean) : [];
-
     try {
         const supabase = createSupabaseClient(req.headers.authorization);
         const insertData: Record<string, unknown> = {
             user_id: user.id,
             content: trimmedContent,
-            tags: cleanTags,
+            tags: hashtagsIn(trimmedContent),
             media: cleanMedia,
         };
         // Legacy compat
@@ -123,7 +103,7 @@ async function publicationsPost(req: VercelRequest, res: VercelResponse) {
         const { data, error } = await supabase
             .from('publications')
             .insert(insertData)
-            .select(`*, author:profiles!publications_user_id_fkey(id, full_name, avatar_url, email)`)
+            .select(`*, author:profiles!publications_user_id_fkey(id, full_name, avatar_url, role)`)
             .single();
         if (error) return res.status(400).json({ error: error.message });
         return res.status(201).json({ publication: data });
@@ -139,7 +119,7 @@ export async function publicationById(req: VercelRequest, res: VercelResponse, i
             const supabase = createSupabaseClient(req.headers.authorization);
             const { data, error } = await supabase
                 .from('publications')
-                .select(`*, author:profiles!publications_user_id_fkey(id, full_name, avatar_url, email)`)
+                .select(`*, author:profiles!publications_user_id_fkey(id, full_name, avatar_url, role)`)
                 .eq('id', id).single();
             if (error || !data) return res.status(404).json({ error: 'Publicación no encontrada' });
             return res.status(200).json({ publication: data });
@@ -174,9 +154,9 @@ export async function publicationById(req: VercelRequest, res: VercelResponse, i
 
             const { data, error } = await supabase
                 .from('publications')
-                .update({ content: trimmedContent, is_edited: true, updated_at: new Date().toISOString() })
+                .update({ content: trimmedContent, tags: hashtagsIn(trimmedContent), is_edited: true, updated_at: new Date().toISOString() })
                 .eq('id', id)
-                .select(`*, author:profiles!publications_user_id_fkey(id, full_name, avatar_url, email)`)
+                .select(`*, author:profiles!publications_user_id_fkey(id, full_name, avatar_url, role)`)
                 .single();
 
             if (error) return res.status(400).json({ error: error.message });
@@ -189,14 +169,15 @@ export async function publicationById(req: VercelRequest, res: VercelResponse, i
         if (!user) return res.status(401).json({ error: 'No autenticado' });
 
         try {
-            const supabase = createSupabaseClient(req.headers.authorization);
-            const { data: pub } = await supabase.from('publications').select('user_id').eq('id', id).single();
+            const { data: pub } = await supabaseAdmin.from('publications').select('user_id, media').eq('id', id).maybeSingle();
             if (!pub) return res.status(404).json({ error: 'Publicación no encontrada' });
             if (pub.user_id !== user.id && user.role === 'user')
                 return res.status(403).json({ error: 'No tienes permisos para eliminar esta publicación' });
 
-            const { error } = await supabase.from('publications').delete().eq('id', id);
-            if (error) return res.status(400).json({ error: error.message });
+            const { error } = await supabaseAdmin.from('publications').delete().eq('id', id);
+            if (error) throw error;
+            const media: { key?: string }[] = Array.isArray(pub.media) ? pub.media : [];
+            await deleteFiles(media.flatMap(m => m.key && MEDIA_KEY.test(m.key) ? [m.key] : []));
             return res.status(200).json({ message: 'Publicación eliminada' });
         } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
     }
@@ -221,10 +202,12 @@ export async function publicationLike(req: VercelRequest, res: VercelResponse, i
             .from('publication_likes').select('user_id').eq('user_id', user.id).eq('publication_id', id).maybeSingle();
 
         if (existing) {
-            await supabase.from('publication_likes').delete().eq('user_id', user.id).eq('publication_id', id);
+            const { error } = await supabase.from('publication_likes').delete().eq('user_id', user.id).eq('publication_id', id);
+            if (error) throw error;
             return res.status(200).json({ liked: false });
         } else {
-            await supabase.from('publication_likes').insert({ user_id: user.id, publication_id: id });
+            const { error } = await supabase.from('publication_likes').insert({ user_id: user.id, publication_id: id });
+            if (error) throw error;
             return res.status(200).json({ liked: true });
         }
     } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
@@ -286,6 +269,28 @@ export async function publicationComments(req: VercelRequest, res: VercelRespons
     return res.status(405).json({ error: 'Method not allowed' });
 }
 
+// DELETE /publications/:id/comments/:commentId — quien lo escribió o quien publicó
+export async function publicationCommentById(req: VercelRequest, res: VercelResponse, id: string, commentId: string) {
+    if (req.method !== 'DELETE') return res.status(405).json({ error: 'Method not allowed' });
+    if (!isValidUUID(id) || !isValidUUID(commentId)) return res.status(400).json({ error: 'ID inválido' });
+    const user = await getAuthUser(req);
+    if (!user) return res.status(401).json({ error: 'No autenticado' });
+
+    const { data: comment } = await supabaseAdmin
+        .from('publication_comments')
+        .select('user_id, publication:publications!inner(user_id)')
+        .eq('id', commentId).eq('publication_id', id).maybeSingle();
+    if (!comment) return res.status(404).json({ error: 'Comentario no encontrado' });
+
+    const publicationOwner = (comment.publication as unknown as { user_id: string }).user_id;
+    if (comment.user_id !== user.id && publicationOwner !== user.id)
+        return res.status(403).json({ error: 'No tienes permisos para eliminar este comentario' });
+
+    const { error } = await supabaseAdmin.from('publication_comments').delete().eq('id', commentId);
+    if (error) return res.status(500).json({ error: 'No se pudo eliminar el comentario' });
+    return res.status(200).json({ message: 'Comentario eliminado' });
+}
+
 async function commentsGet(req: VercelRequest, res: VercelResponse, publicationId: string) {
     try {
         const supabase = createSupabaseClient(req.headers.authorization);
@@ -313,8 +318,10 @@ async function commentsPost(req: VercelRequest, res: VercelResponse, publication
     if (!user) return res.status(401).json({ error: 'No autenticado' });
 
     const { content } = req.body;
-    if (!content?.trim()) return res.status(400).json({ error: 'El contenido es requerido' });
+    if (typeof content !== 'string' || !content.trim()) return res.status(400).json({ error: 'El contenido es requerido' });
     if (content.length > 500) return res.status(400).json({ error: 'El comentario no puede exceder 500 caracteres' });
+    const moderation = validateContent(content);
+    if (!moderation.valid) return res.status(400).json({ error: moderation.reason });
 
     try {
         const supabase = createSupabaseClient(req.headers.authorization);

@@ -58,7 +58,11 @@ export async function uploadsSignedUrl(req: VercelRequest, res: VercelResponse) 
         const now = new Date();
         const yyyy = now.getUTCFullYear();
         const mm = String(now.getUTCMonth() + 1).padStart(2, '0');
-        const key = `posts/${yyyy}/${mm}/${nanoid(16)}-${sanitizeFileName(fileName)}`;
+        const ALLOWED_FOLDERS = new Set(['posts', 'stories']);
+        const folder = typeof req.body.folder === 'string' && ALLOWED_FOLDERS.has(req.body.folder)
+            ? req.body.folder
+            : 'posts';
+        const key = `${folder}/${yyyy}/${mm}/${nanoid(16)}-${sanitizeFileName(fileName)}`;
 
         const command = new PutObjectCommand({
             Bucket: getR2Bucket(),

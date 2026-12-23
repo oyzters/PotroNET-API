@@ -1,11 +1,23 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { supabaseAdmin } from '../../server/lib/supabase';
 import { sendEmail } from '../../server/lib/email';
+import { purgeExpiredStories } from '../../server/routes/stories';
 import { unrespondedMessageTemplate } from '../../server/lib/email-templates';
 
 // Ejecutado por Vercel Cron diariamente a las 6 PM (ver vercel.json)
-// Busca mensajes enviados hace 24-48h sin respuesta
-export default async function handler(_req: VercelRequest, res: VercelResponse) {
+// Busca mensajes enviados hace 24-48h sin respuesta y borra las historias vencidas.
+// Vercel manda CRON_SECRET en Authorization; sin ese secreto la tarea no corre,
+// porque la URL es pública y cada llamada envía correos.
+export default async function handler(req: VercelRequest, res: VercelResponse) {
+    const secret = process.env.CRON_SECRET;
+    if (!secret) return res.status(503).json({ error: 'Falta CRON_SECRET' });
+    if (req.headers.authorization !== `Bearer ${secret}`) return res.status(401).json({ error: 'No autorizado' });
+
+    const storiesDeleted = await purgeExpiredStories().catch(err => {
+        console.error('[cron] purgeExpiredStories error:', err);
+        return null;
+    });
+
     try {
         const now = new Date();
         const oneDayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000);
@@ -22,7 +34,7 @@ export default async function handler(_req: VercelRequest, res: VercelResponse) 
             .lte('created_at', oneDayAgo.toISOString())
             .order('created_at', { ascending: false });
 
-        if (!candidates?.length) return res.status(200).json({ checked: 0, reminded: 0 });
+        if (!candidates?.length) return res.status(200).json({ checked: 0, reminded: 0, storiesDeleted });
 
         // Deduplicar: solo enviar un recordatorio por receiver (el mensaje más reciente)
         const seen = new Set<string>();
@@ -62,7 +74,7 @@ export default async function handler(_req: VercelRequest, res: VercelResponse) 
             }
         }
 
-        return res.status(200).json({ checked: candidates.length, reminded });
+        return res.status(200).json({ checked: candidates.length, reminded, storiesDeleted });
     } catch (err) {
         console.error('[cron] check-unresponded error:', err);
         return res.status(500).json({ error: 'Error en cron' });

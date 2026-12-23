@@ -2,6 +2,7 @@ import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser } from '../lib/auth';
 import { createSupabaseClient, supabaseAdmin, getSupabaseAdmin } from '../lib/supabase';
 import { sendPush } from '../lib/push';
+import { getFriendIds } from '../lib/friends';
 
 // GET|POST /follows
 export async function followsIndex(req: VercelRequest, res: VercelResponse) {
@@ -186,4 +187,24 @@ async function followDelete(req: VercelRequest, res: VercelResponse, userId: str
 
         return res.status(200).json({ message: 'Dejaste de seguir al usuario' });
     } catch { return res.status(500).json({ error: 'Error interno del servidor' }); }
+}
+
+// GET /follows/friends — a quién sigo y me sigue de vuelta
+export async function friendsList(req: VercelRequest, res: VercelResponse) {
+    if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
+    const user = await getAuthUser(req);
+    if (!user) return res.status(401).json({ error: 'No autenticado' });
+
+    try {
+        const ids = await getFriendIds(user.id);
+        if (ids.length === 0) return res.status(200).json({ friends: [] });
+        const { data, error } = await supabaseAdmin
+            .from('profiles').select('id, full_name, avatar_url')
+            .in('id', ids).eq('is_banned', false).order('full_name');
+        if (error) throw error;
+        return res.status(200).json({ friends: data });
+    } catch (err) {
+        console.error('friendsList:', err);
+        return res.status(500).json({ error: 'Error interno del servidor' });
+    }
 }

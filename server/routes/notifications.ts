@@ -1,6 +1,22 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { getAuthUser } from '../lib/auth';
-import { createSupabaseClient } from '../lib/supabase';
+import { createSupabaseClient, supabaseAdmin } from '../lib/supabase';
+
+// GET /unread — contadores para la navegación
+export async function unreadCounts(req: VercelRequest, res: VercelResponse) {
+    if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
+    const user = await getAuthUser(req);
+    if (!user) return res.status(401).json({ error: 'No autenticado' });
+
+    const [messages, notifications] = await Promise.all([
+        supabaseAdmin.from('messages').select('id', { count: 'exact', head: true })
+            .eq('receiver_id', user.id).eq('is_read', false),
+        supabaseAdmin.from('notifications').select('id', { count: 'exact', head: true })
+            .eq('user_id', user.id).eq('is_read', false),
+    ]);
+    if (messages.error || notifications.error) return res.status(500).json({ error: 'Error interno del servidor' });
+    return res.status(200).json({ messages: messages.count || 0, notifications: notifications.count || 0 });
+}
 
 // GET|PATCH /notifications
 export async function notificationsIndex(req: VercelRequest, res: VercelResponse) {
