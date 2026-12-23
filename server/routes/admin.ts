@@ -127,13 +127,22 @@ export async function adminUsers(req: VercelRequest, res: VercelResponse) {
             return res.status(403).json({ error: 'Solo sudo puede cambiar roles y banear usuarios' });
 
         const updates: Record<string, unknown> = {};
-        if (role !== undefined) updates.role = role;
-        if (is_banned !== undefined) updates.is_banned = is_banned;
+        if (role !== undefined) {
+            if (!['user', 'admin', 'sudo'].includes(role)) return res.status(400).json({ error: 'Rol inválido' });
+            updates.role = role;
+        }
+        if (is_banned !== undefined) updates.is_banned = is_banned === true;
+        if (user_id === user!.id) return res.status(400).json({ error: 'No puedes cambiar tu propio rol ni suspenderte' });
         if (Object.keys(updates).length === 0) return res.status(400).json({ error: 'No hay datos para actualizar' });
 
         try {
             const { data, error } = await supabaseAdmin.from('profiles').update(updates).eq('id', user_id).select(`*, career:careers(id, name)`).single();
             if (error) return res.status(400).json({ error: error.message });
+            if (is_banned !== undefined) {
+                // Cierra también el inicio de sesión y la renovación del token
+                const { error: banError } = await supabaseAdmin.auth.admin.updateUserById(user_id, { ban_duration: is_banned ? '876000h' : 'none' });
+                if (banError) console.error('adminUsers ban:', banError);
+            }
             if (role !== undefined) logAdminAction(user!.id, 'admin_role_change', user_id, { new_role: role }).catch(() => {});
             if (is_banned !== undefined) logAdminAction(user!.id, is_banned ? 'admin_user_ban' : 'admin_user_unban', user_id, { is_banned }).catch(() => {});
             return res.status(200).json({ user: data });

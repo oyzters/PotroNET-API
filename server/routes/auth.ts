@@ -1,9 +1,11 @@
 import type { VercelRequest, VercelResponse } from '@vercel/node';
 import { createClient } from '@supabase/supabase-js';
-import { getAuthUser } from '../lib/auth';
+import { getSession } from '../lib/auth';
 import { supabaseAdmin } from '../lib/supabase';
 import { sendEmail } from '../lib/email';
 import { emailVerificationTemplate, passwordResetTemplate, accountLockedTemplate } from '../lib/email-templates';
+
+const SUSPENDED = 'Tu cuenta está suspendida. Escribe al equipo de PotroNET si crees que es un error.';
 
 // Password complexity: min 10 chars, 1 uppercase, 1 number, 1 special char
 function validatePassword(password: string): string | null {
@@ -82,6 +84,9 @@ export async function login(req: VercelRequest, res: VercelResponse) {
             password,
         });
 
+        if (error?.code === 'user_banned') {
+            return res.status(403).json({ error: SUSPENDED });
+        }
         if (error) {
             // Track failed attempt
             const entry = loginAttempts.get(emailKey) || { count: 0, lockUntil: 0, windowStart: now };
@@ -249,7 +254,8 @@ export async function resendVerification(req: VercelRequest, res: VercelResponse
 export async function me(req: VercelRequest, res: VercelResponse) {
     if (req.method !== 'GET') return res.status(405).json({ error: 'Method not allowed' });
 
-    const user = await getAuthUser(req);
+    const { user, banned } = await getSession(req);
+    if (banned) return res.status(403).json({ error: SUSPENDED });
     if (!user) return res.status(401).json({ error: 'No autenticado' });
 
     try {
